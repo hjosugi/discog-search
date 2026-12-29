@@ -35,7 +35,7 @@ export function RoleFilterLinks({
               preventScrollReset
               minH={{ base: "44px", md: 6 }}
               aria-current={isActive ? "true" : undefined}
-              leftIcon={isActive ? <AppIcon name="check" size={12} /> : undefined}
+              {...(isActive && { leftIcon: <AppIcon name="check" size={12} /> })}
               colorScheme={isActive ? "blue" : "gray"}
               size="xs"
               variant={isActive ? "solid" : "outline"}

@@ -1,9 +1,15 @@
+import { clamp, isNil } from "es-toolkit"
+
 import {
   createDiscogsCache,
   type DiscogsCacheEnv,
   type DiscogsCacheStore,
 } from "./cache"
-import { DiscogsFetchError, DiscogsRateLimitError } from "./errors"
+import {
+  DiscogsFetchError,
+  DiscogsRateLimitError,
+  DiscogsResponseError,
+} from "./errors"
 
 export type DiscogsEnv = {
   DISCOGS_API_BASE_URL?: string
@@ -12,20 +18,37 @@ export type DiscogsEnv = {
   DISCOGS_API_SECRET?: string
 }
 
-export type DiscogsQuery = Record<string, string | number | null | undefined>
+export type DiscogsQuery = Readonly<
+  Record<string, string | number | null | undefined>
+>
+
+/** Ids are numbers, so user input cannot reach any other Discogs path. */
+export type DiscogsPath =
+  | "database/search"
+  | `masters/${number}`
+  | `masters/${number}/versions`
+  | `releases/${number}`
+
+export type DiscogsRequest<T> = {
+  path: DiscogsPath
+  query?: DiscogsQuery
+  ttlMs: number
+  /** Validates the raw JSON. Its result is what gets cached and returned. */
+  decode: (value: unknown) => T
+}
 
 /**
  * Low-level Discogs HTTP client: authentication, query building, response
  * caching (memory + KV or Cache API), in-flight request coalescing, and the
- * 429 cooldown shared across isolates. It returns raw
- * JSON; use the typed functions in `./api` to get validated payloads.
+ * 429 cooldown shared across isolates.
  */
 export type DiscogsClient = {
-  request(endpoint: string, params?: DiscogsQuery): Promise<unknown>
+  request<T>(request: DiscogsRequest<T>): Promise<T>
 }
 
-const CACHE_TTL_MS = 10 * 60 * 1000
-const RATE_LIMIT_FALLBACK_MS = 30 * 1000
+const REQUEST_TIMEOUT_MS = 10 * 1000
+const RATE_LIMIT_FALLBACK_SECONDS = 30
+const RATE_LIMIT_MAX_SECONDS = 5 * 60
 const MAX_ERROR_BODY_BYTES = 2048
 const DISCOGS_API_BASE_URL = "https://api.discogs.com"
 
@@ -45,131 +68,136 @@ export function createDiscogsClient(
     pending = isolatePendingRequests,
   }: DiscogsClientOptions = {}
 ): DiscogsClient {
-  return {
-    async request(endpoint: string, params: DiscogsQuery = {}) {
-      const url = getDiscogsApiUrl(endpoint, env)
+  const headers = buildHeaders(env)
 
-      Object.entries(params).forEach(([key, value]) => {
-        if (value !== undefined && value !== null && value !== "") {
-          url.searchParams.append(key, String(value))
-        }
-      })
-
-      const cacheKey = url.toString()
-      // Cached data is served even during a cooldown.
-      const cached = await cache.getResponse(cacheKey)
-      if (cached !== undefined) {
-        return cached
+  const fetchAndCache = async <T>(
+    url: string,
+    request: DiscogsRequest<T>
+  ): Promise<T> => {
+    const response = await fetchFromDiscogs(url, headers)
+    if (!response.ok) {
+      const error = await toFetchError(response)
+      if (error instanceof DiscogsRateLimitError) {
+        await cache.setRateLimitedUntil(error.retryAt)
       }
+      throw error
+    }
+
+    const json: unknown = await response.json().catch((cause: unknown) => {
+      throw new DiscogsResponseError(request.path, String(cause))
+    })
+    const value = request.decode(json)
+    await cache.putResponse(url, value, request.ttlMs)
+    return value
+  }
+
+  return {
+    async request<T>(request: DiscogsRequest<T>) {
+      const url = buildUrl(env, request)
+
+      // Cached data is served even during a cooldown. Entries were decoded
+      // before they were stored under this URL, hence the cast.
+      const cached = await cache.getResponse(url)
+      if (cached !== undefined) return cached as T
 
       const rateLimitedUntil = await cache.getRateLimitedUntil()
       if (Date.now() < rateLimitedUntil) {
         throw new DiscogsRateLimitError(rateLimitedUntil)
       }
 
-      const pendingRequest = pending.get(cacheKey)
-      if (pendingRequest) {
-        return pendingRequest
-      }
+      const inFlight = pending.get(url)
+      if (inFlight) return inFlight as Promise<T>
 
-      const request = fetch(cacheKey, { headers: getDiscogsHeaders(env) })
-        .then(async (response) => {
-          if (!response.ok) {
-            const details = await readLimitedText(response, MAX_ERROR_BODY_BYTES)
-            const message = [
-              `Discogs API request error (${response.status})`,
-              response.statusText,
-              details,
-            ]
-              .filter(Boolean)
-              .join(": ")
-
-            if (response.status === 429) {
-              const until = Date.now() + getRateLimitTtl(response)
-              await cache.setRateLimitedUntil(until)
-              throw new DiscogsRateLimitError(until, message)
-            }
-
-            throw new DiscogsFetchError(message, response.status)
-          }
-
-          const json: unknown = await response.json()
-          await cache.putResponse(cacheKey, json, CACHE_TTL_MS)
-          return json
-        })
-        .finally(() => {
-          pending.delete(cacheKey)
-        })
-
-      pending.set(cacheKey, request)
-      return request
+      const started = fetchAndCache(url, request).finally(() => pending.delete(url))
+      pending.set(url, started)
+      return started
     },
   }
 }
 
-function getDiscogsApiUrl(endpoint: string, env: DiscogsEnv) {
+const fetchFromDiscogs = (url: string, headers: Headers) =>
+  fetch(url, { headers, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }).catch(
+    (cause: unknown) => {
+      throw new DiscogsFetchError(`Discogs could not be reached: ${String(cause)}`, 502)
+    }
+  )
+
+function buildUrl(
+  env: DiscogsEnv,
+  { path, query = {} }: Pick<DiscogsRequest<unknown>, "path" | "query">
+) {
   const baseUrl = env.DISCOGS_API_BASE_URL || DISCOGS_API_BASE_URL
-  return new URL(endpoint.replace(/^\/+/, ""), `${baseUrl.replace(/\/+$/, "")}/`)
+  const url = new URL(path, `${baseUrl.replace(/\/+$/, "")}/`)
+  url.search = new URLSearchParams(
+    Object.entries(query).flatMap(([key, value]) =>
+      isNil(value) || value === "" ? [] : [[key, String(value)]]
+    )
+  ).toString()
+  return url.toString()
 }
 
-function getDiscogsHeaders(env: DiscogsEnv) {
-  const headers = new Headers({
+function buildHeaders(env: DiscogsEnv) {
+  const authorization = getAuthorization(env)
+  return new Headers({
     "User-Agent": "discog-search/0.1",
+    ...(authorization && { Authorization: authorization }),
   })
-  const token = env.DISCOGS_TOKEN
-  const key = env.DISCOGS_API_KEY
-  const secret = env.DISCOGS_API_SECRET
-
-  if (token) {
-    headers.set("Authorization", `Discogs token=${token}`)
-  } else if (key && secret) {
-    headers.set("Authorization", `Discogs key=${key}, secret=${secret}`)
-  }
-
-  return headers
 }
 
-function getRateLimitTtl(response: Response) {
-  const retryAfter = response.headers.get("Retry-After")
-  const retryAfterSeconds = retryAfter ? Number(retryAfter) : NaN
-
-  if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
-    return retryAfterSeconds * 1000
-  }
-
-  return RATE_LIMIT_FALLBACK_MS
+function getAuthorization({
+  DISCOGS_TOKEN: token,
+  DISCOGS_API_KEY: key,
+  DISCOGS_API_SECRET: secret,
+}: DiscogsEnv) {
+  if (token) return `Discogs token=${token}`
+  if (key && secret) return `Discogs key=${key}, secret=${secret}`
+  return undefined
 }
 
+/** The message is for logs only; clients see the fixed text in `API_ERRORS`. */
+async function toFetchError(response: Response) {
+  const message = [
+    `Discogs API request error (${response.status})`,
+    response.statusText,
+    await readLimitedText(response, MAX_ERROR_BODY_BYTES),
+  ]
+    .filter(Boolean)
+    .join(": ")
+
+  return response.status === 429
+    ? new DiscogsRateLimitError(Date.now() + getRetryDelayMs(response), message)
+    : new DiscogsFetchError(message, response.status)
+}
+
+function getRetryDelayMs(response: Response) {
+  const seconds = Number(response.headers.get("Retry-After"))
+  return (
+    1000 *
+    (seconds > 0
+      ? clamp(seconds, 1, RATE_LIMIT_MAX_SECONDS)
+      : RATE_LIMIT_FALLBACK_SECONDS)
+  )
+}
+
+/** Reads at most `maxBytes`, so a huge error body cannot exhaust memory. */
 async function readLimitedText(response: Response, maxBytes: number) {
-  if (!response.body) return ""
+  const reader = response.body?.getReader()
+  if (!reader) return ""
 
-  const reader = response.body.getReader()
-  const chunks: Uint8Array[] = []
-  let received = 0
+  const decoder = new TextDecoder()
+  const readFrom = async (text: string, received: number): Promise<string> => {
+    const { done, value } = await reader.read()
+    if (done) return text + decoder.decode()
+
+    const chunk = value.subarray(0, maxBytes - received)
+    const next = text + decoder.decode(chunk, { stream: true })
+    const total = received + chunk.byteLength
+    return total < maxBytes ? readFrom(next, total) : next
+  }
 
   try {
-    while (received < maxBytes) {
-      const { done, value } = await reader.read()
-      if (done || !value) break
-      const remaining = maxBytes - received
-      const chunk = value.byteLength > remaining ? value.slice(0, remaining) : value
-      chunks.push(chunk)
-      received += chunk.byteLength
-      if (value.byteLength > remaining) break
-    }
+    return await readFrom("", 0)
   } finally {
-    reader.releaseLock()
+    await reader.cancel()
   }
-
-  return new TextDecoder().decode(concatChunks(chunks, received))
-}
-
-function concatChunks(chunks: Uint8Array[], totalBytes: number) {
-  const bytes = new Uint8Array(totalBytes)
-  let offset = 0
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset)
-    offset += chunk.byteLength
-  }
-  return bytes
 }

@@ -1,4 +1,7 @@
+import { isOneOf } from "./object"
+
 const YOUTUBE_ID = /^[A-Za-z0-9_-]{11}$/
+const isVideoSection = isOneOf(["embed", "shorts", "live", "v"])
 const YOUTUBE_HOSTS = new Set([
   "youtube.com",
   "www.youtube.com",
@@ -32,7 +35,7 @@ export function getYouTubeVideoId(value: string) {
       id = url.searchParams.get("v")
     } else {
       const [, section, candidate] = url.pathname.split("/")
-      if (["embed", "shorts", "live", "v"].includes(section)) {
+      if (isVideoSection(section)) {
         id = candidate || null
       }
     }

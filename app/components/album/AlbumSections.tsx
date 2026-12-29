@@ -28,7 +28,7 @@ export function AlbumSections({
   performers: ReactNode
   tracks: ReactNode
   trackCount: number
-  selectedPosition?: string
+  selectedPosition?: string | undefined
 }) {
   const { t } = useI18n()
   const layout = useBreakpointValue(

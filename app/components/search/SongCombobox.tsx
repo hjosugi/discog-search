@@ -18,11 +18,8 @@ import { useFetcher, useNavigate } from "react-router"
 import { AppIcon } from "../AppIcon"
 import { HiddenLabel } from "./HiddenLabel"
 import { useI18n } from "~/i18n/I18nProvider"
+import type { SuggestionApiData } from "~/server/data"
 import type { SearchResult } from "~/types"
-
-type SuggestionData = {
-  suggestions: SearchResult[]
-}
 
 const MIN_QUERY_LENGTH = 3
 const SUGGESTION_DELAY_MS = 600
@@ -55,7 +52,7 @@ export function SongCombobox({
 }) {
   const { t } = useI18n()
   const navigate = useNavigate()
-  const fetcher = useFetcher<SuggestionData>()
+  const fetcher = useFetcher<SuggestionApiData>()
   const fetcherRef = useRef(fetcher)
   fetcherRef.current = fetcher
   const [isOpen, setIsOpen] = useState(false)
@@ -65,8 +62,9 @@ export function SongCombobox({
   const suggestions =
     query.length >= MIN_QUERY_LENGTH ? fetcher.data?.suggestions || [] : []
   const isExpanded = isOpen && suggestions.length > 0
+  const activeSuggestion = suggestions[activeIndex]
   const activeOptionId =
-    isExpanded && activeIndex >= 0 ? `${id}-option-${activeIndex}` : undefined
+    isExpanded && activeSuggestion ? `${id}-option-${activeIndex}` : undefined
 
   useEffect(() => {
     if (!isOpen || query.length < MIN_QUERY_LENGTH) return
@@ -75,7 +73,7 @@ export function SongCombobox({
       const params = new URLSearchParams({ song: query })
       if (credit) params.set("credit", credit)
       if (genre) params.set("genre", genre)
-      fetcherRef.current.load(`/search/suggestions?${params.toString()}`)
+      void fetcherRef.current.load(`/search/suggestions?${params.toString()}`)
     }, SUGGESTION_DELAY_MS)
 
     return () => window.clearTimeout(timeout)
@@ -87,7 +85,7 @@ export function SongCombobox({
 
   const openSuggestion = (suggestion: SearchResult) => {
     setIsOpen(false)
-    navigate(buildHref(suggestion))
+    void navigate(buildHref(suggestion))
   }
 
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
@@ -109,9 +107,9 @@ export function SongCombobox({
         )
         break
       case "Enter":
-        if (isExpanded && activeIndex >= 0) {
+        if (isExpanded && activeSuggestion) {
           event.preventDefault()
-          openSuggestion(suggestions[activeIndex])
+          openSuggestion(activeSuggestion)
         }
         break
       case "Escape":

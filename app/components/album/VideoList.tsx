@@ -67,7 +67,9 @@ function YouTubeLiteEmbed({
           <Box
             as="button"
             type="button"
-            aria-label={t("album.video.play", { title: video.title })}
+            aria-label={[t("album.video.play", { title: video.title }), duration]
+              .filter(Boolean)
+              .join(" ")}
             onClick={() => setIsPlaying(true)}
             position="relative"
             cursor="pointer"

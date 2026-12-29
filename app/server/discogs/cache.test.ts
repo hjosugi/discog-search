@@ -9,7 +9,7 @@ import {
   type CacheLike,
   type KvNamespaceLike,
 } from "./cache"
-import { createDiscogsClient } from "./client"
+import { createDiscogsClient, type DiscogsPath } from "./client"
 import { DiscogsRateLimitError } from "./errors"
 
 const env = {
@@ -19,7 +19,7 @@ const env = {
 
 function fakeKv() {
   const values = new Map<string, string>()
-  const puts: Array<{ key: string; expirationTtl?: number }> = []
+  const puts: Array<{ key: string; expirationTtl: number | undefined }> = []
   const kv: KvNamespaceLike = {
     async get(key) {
       const value = values.get(key)
@@ -46,6 +46,12 @@ function fakeCacheApi() {
   return { cache, entries }
 }
 
+const rawRequest = (path: DiscogsPath) => ({
+  path,
+  ttlMs: 60_000,
+  decode: (value: unknown) => value,
+})
+
 /** A fresh client per call simulates a new Workers isolate. */
 function isolateClient(shared: ReturnType<typeof createKvCacheStore>) {
   return createDiscogsClient(env, {
@@ -69,6 +75,18 @@ describe("cache stores", () => {
     expect(await store.getResponse("a")).toBeUndefined()
   })
 
+  it("evicts the oldest memory entry when it is full", async () => {
+    const store = createMemoryCacheStore(2)
+    await store.putResponse("a", 1, 1000)
+    await store.putResponse("b", 2, 1000)
+    await store.putResponse("a", 3, 1000)
+    await store.putResponse("c", 4, 1000)
+
+    expect(await store.getResponse("a")).toBe(3)
+    expect(await store.getResponse("b")).toBeUndefined()
+    expect(await store.getResponse("c")).toBe(4)
+  })
+
   it("stores KV entries under hashed keys with a KV-compatible TTL", async () => {
     const { kv, values, puts } = fakeKv()
     const store = createKvCacheStore(kv)
@@ -78,8 +96,8 @@ describe("cache stores", () => {
 
     expect(await store.getResponse(longKey)).toEqual({ id: 1 })
     const [key] = [...values.keys()]
-    expect(key).toMatch(/^discogs:v1:[0-9a-f]{64}$/)
-    expect(puts[0].expirationTtl).toBe(60)
+    expect(key).toMatch(/^discogs:v2:[0-9a-f]{64}$/)
+    expect(puts[0]?.expirationTtl).toBe(60)
   })
 
   it("round-trips the rate limit through KV and the Cache API", async () => {
@@ -102,11 +120,11 @@ describe("cache stores", () => {
 
     await store.putResponse("https://api.discogs.com/masters/1", { id: 1 }, 600_000)
 
-    const [[url, response]] = [...entries.entries()]
+    const [[url, response] = []] = entries
     expect(url).toBe(
-      "https://discogs-cache.internal/response?key=https%3A%2F%2Fapi.discogs.com%2Fmasters%2F1"
+      "https://discogs-cache.internal/v2/response?key=https%3A%2F%2Fapi.discogs.com%2Fmasters%2F1"
     )
-    expect(response.headers.get("Cache-Control")).toBe("public, max-age=600")
+    expect(response?.headers.get("Cache-Control")).toBe("public, max-age=600")
     expect(await store.getResponse("https://api.discogs.com/masters/1")).toEqual({ id: 1 })
 
     vi.advanceTimersByTime(600_001)
@@ -162,8 +180,8 @@ describe("Discogs client across isolates", () => {
     vi.stubGlobal("fetch", fetchMock)
     const shared = createKvCacheStore(fakeKv().kv)
 
-    await isolateClient(shared).request("masters/1")
-    const second = await isolateClient(shared).request("masters/1")
+    await isolateClient(shared).request(rawRequest("masters/1"))
+    const second = await isolateClient(shared).request(rawRequest("masters/1"))
 
     expect(second).toEqual({ id: 1, title: "Shared" })
     expect(fetchMock).toHaveBeenCalledTimes(1)
@@ -177,10 +195,10 @@ describe("Discogs client across isolates", () => {
     vi.stubGlobal("fetch", fetchMock)
     const shared = createCacheApiStore(fakeCacheApi().cache)
 
-    await expect(isolateClient(shared).request("masters/1")).rejects.toBeInstanceOf(
+    await expect(isolateClient(shared).request(rawRequest("masters/1"))).rejects.toBeInstanceOf(
       DiscogsRateLimitError
     )
-    await expect(isolateClient(shared).request("masters/2")).rejects.toBeInstanceOf(
+    await expect(isolateClient(shared).request(rawRequest("masters/2"))).rejects.toBeInstanceOf(
       DiscogsRateLimitError
     )
     expect(fetchMock).toHaveBeenCalledTimes(1)
@@ -189,9 +207,9 @@ describe("Discogs client across isolates", () => {
   it("still serves cached data while the cooldown is active", async () => {
     const shared = createKvCacheStore(fakeKv().kv)
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({ id: 1 })))
-    await isolateClient(shared).request("masters/1")
+    await isolateClient(shared).request(rawRequest("masters/1"))
     await shared.setRateLimitedUntil(Date.now() + 30_000)
 
-    await expect(isolateClient(shared).request("masters/1")).resolves.toEqual({ id: 1 })
+    await expect(isolateClient(shared).request(rawRequest("masters/1"))).resolves.toEqual({ id: 1 })
   })
 })

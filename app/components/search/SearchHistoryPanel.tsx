@@ -3,7 +3,6 @@ import { Link as RouterLink } from "react-router"
 
 import { AppIcon } from "../AppIcon"
 import {
-  buildSearchHistoryHref,
   buildSearchHistorySummary,
   type SearchHistoryEntry,
 } from "~/hooks/useSearchHistory"
@@ -53,7 +52,7 @@ export function SearchHistoryPanel({
             <HStack as="li" key={entry.id} spacing={2}>
               <Button
                 as={RouterLink}
-                to={buildSearchHistoryHref(entry)}
+                to={entry.id}
                 justifyContent="flex-start"
                 leftIcon={<AppIcon name="search" size={14} />}
                 minW={0}

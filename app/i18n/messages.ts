@@ -1,7 +1,9 @@
+import type { Placeholders, SameUnion } from "../utils/types"
+
 /**
- * UI dictionaries. `en` is the source of truth for keys; `ja` must provide
- * every key (enforced by the `Messages` type and a unit test). Placeholders use
- * `{name}` and are filled by `translate()`.
+ * UI dictionaries. `en` is the source of truth: message keys and the
+ * parameters each message needs are read from its literal types. `ja` has to
+ * provide every key with the same `{placeholders}`, or it does not compile.
  */
 export const en = {
   "app.name": "Sideman Album Finder",
@@ -70,7 +72,12 @@ export const en = {
   "results.searching": "Searching albums",
   "results.heading": "Search results",
   "results.guide.title": "Start with a credit, song, or genre",
-  "results.guide.examples": "Search examples:",
+  "results.guide.examples": "Open a sample search, or copy its URL and change the values:",
+  "results.guide.sample.credit": "Albums crediting Tony Williams",
+  "results.guide.sample.role": "Tony Williams on drums in the 1960s",
+  "results.guide.sample.song": "Albums with the track “Nefertiti”",
+  "results.guide.sample.creditSong": "Herbie Hancock on “Maiden Voyage”",
+  "results.guide.sample.genre": "Jazz LPs released in Japan, oldest first",
   "results.empty.title": "No albums found for {summary}",
   "results.empty.thisSearch": "this search",
   "results.empty.credit": "credit \"{value}\"",
@@ -162,6 +169,8 @@ export const en = {
   "error.page.notFoundBody": "The page you opened does not exist.",
   "error.page.back": "Back to Search",
 
+  "error.not_found": "This API endpoint does not exist.",
+  "error.too_many_requests": "Too many requests. Please wait a minute and try again.",
   "error.discogs_auth":
     "Discogs rejected the request. Check DISCOGS_TOKEN, or DISCOGS_API_KEY and DISCOGS_API_SECRET, then restart the dev server.",
   "error.discogs_rate_limited":
@@ -178,7 +187,28 @@ export const en = {
 export type MessageKey = keyof typeof en
 export type Messages = Record<MessageKey, string>
 
-export const ja: Messages = {
+/** The parameter names of a message: `"results.showing"` -> `"count" | "total"` */
+export type MessageParam<Key extends MessageKey> = Placeholders<(typeof en)[Key]>
+
+/** Keys of messages without parameters, for labels stored in data. */
+export type PlainMessageKey = {
+  [Key in MessageKey]: [MessageParam<Key>] extends [never] ? Key : never
+}[MessageKey]
+
+/** Replaces the type of every message whose placeholders differ from `en`. */
+type CheckedMessages<Translated extends Messages> = {
+  [Key in keyof Translated]: Key extends MessageKey
+    ? SameUnion<Placeholders<Translated[Key]>, MessageParam<Key>> extends true
+      ? Translated[Key]
+      : { error: "placeholders differ from the English message" }
+    : never
+}
+
+const defineTranslation = <const Translated extends Messages>(
+  messages: Translated & CheckedMessages<Translated>
+): Messages => messages
+
+export const ja = defineTranslation({
   "app.name": "Sideman Album Finder",
   "app.tagline": "Discogs クレジット検索",
   "app.skipToContent": "本文へスキップ",
@@ -245,7 +275,12 @@ export const ja: Messages = {
   "results.searching": "アルバムを検索中",
   "results.heading": "検索結果",
   "results.guide.title": "クレジット・曲名・ジャンルのどれかから検索",
-  "results.guide.examples": "検索例:",
+  "results.guide.examples": "検索例を開くか、URL をコピーして値を書き換えてください。",
+  "results.guide.sample.credit": "Tony Williams がクレジットされたアルバム",
+  "results.guide.sample.role": "1960 年代に Tony Williams がドラムを演奏したアルバム",
+  "results.guide.sample.song": "「Nefertiti」の収録アルバム",
+  "results.guide.sample.creditSong": "Herbie Hancock 参加の「Maiden Voyage」",
+  "results.guide.sample.genre": "日本で発売されたジャズ LP (古い順)",
   "results.empty.title": "{summary} に一致するアルバムはありません",
   "results.empty.thisSearch": "この条件",
   "results.empty.credit": "クレジット「{value}」",
@@ -337,6 +372,8 @@ export const ja: Messages = {
   "error.page.notFoundBody": "開いたページは存在しません。",
   "error.page.back": "検索に戻る",
 
+  "error.not_found": "この API エンドポイントは存在しません。",
+  "error.too_many_requests": "リクエストが多すぎます。1 分ほど待ってからもう一度お試しください。",
   "error.discogs_auth":
     "Discogs にリクエストを拒否されました。DISCOGS_TOKEN (または DISCOGS_API_KEY と DISCOGS_API_SECRET) を確認して開発サーバーを再起動してください。",
   "error.discogs_rate_limited":
@@ -348,4 +385,4 @@ export const ja: Messages = {
   "error.internal": "問題が発生しました。もう一度お試しください。",
   "error.searchFailed": "Discogs の検索結果を取得できませんでした。もう一度お試しください。",
   "error.albumFailed": "アルバム詳細を読み込めませんでした。",
-}
+})

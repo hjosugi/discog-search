@@ -11,6 +11,8 @@
  * 3. memory only (Node tests, plain Vite dev).
  */
 
+import { isRecord } from "../../utils/object"
+
 export type DiscogsCacheStore = {
   /** Returns the cached JSON value, or undefined when missing or expired. */
   getResponse(key: string): Promise<unknown>
@@ -40,18 +42,24 @@ export type DiscogsCacheEnv = {
   DISCOGS_CACHE?: KvNamespaceLike
 }
 
-const KV_KEY_PREFIX = "discogs:v1:"
-const KV_RATE_LIMIT_KEY = "discogs:v1:rate-limited-until"
+// Bump the version whenever the shape of cached values changes.
+const CACHE_VERSION = "v2"
+const KV_KEY_PREFIX = `discogs:${CACHE_VERSION}:`
+const KV_RATE_LIMIT_KEY = `${KV_KEY_PREFIX}rate-limited-until`
 // Workers KV rejects expirationTtl values below 60 seconds.
 const KV_MIN_TTL_SECONDS = 60
-const CACHE_API_ORIGIN = "https://discogs-cache.internal"
+const CACHE_API_ORIGIN = `https://discogs-cache.internal/${CACHE_VERSION}`
+/** Bounds isolate memory: distinct queries would otherwise pile up in it. */
+const MAX_MEMORY_ENTRIES = 200
 
 type MemoryEntry = {
   expiresAt: number
   value: unknown
 }
 
-export function createMemoryCacheStore(): DiscogsCacheStore {
+export function createMemoryCacheStore(
+  maxEntries = MAX_MEMORY_ENTRIES
+): DiscogsCacheStore {
   const responses = new Map<string, MemoryEntry>()
   let rateLimitedUntil = 0
 
@@ -66,6 +74,12 @@ export function createMemoryCacheStore(): DiscogsCacheStore {
       return entry.value
     },
     async putResponse(key, value, ttlMs) {
+      // A Map iterates in insertion order, so the first key is the oldest.
+      responses.delete(key)
+      const [oldestKey] = responses.keys()
+      if (responses.size >= maxEntries && oldestKey !== undefined) {
+        responses.delete(oldestKey)
+      }
       responses.set(key, { expiresAt: Date.now() + ttlMs, value })
     },
     async getRateLimitedUntil() {
@@ -223,13 +237,7 @@ async function getKvKey(key: string) {
 }
 
 function isStoredEntry(value: unknown): value is MemoryEntry {
-  return Boolean(
-    value &&
-      typeof value === "object" &&
-      "expiresAt" in value &&
-      typeof value.expiresAt === "number" &&
-      "value" in value
-  )
+  return isRecord(value) && typeof value.expiresAt === "number" && "value" in value
 }
 
 async function safely<T>(

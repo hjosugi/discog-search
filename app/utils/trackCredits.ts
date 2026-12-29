@@ -1,3 +1,5 @@
+import { compact, inRange, uniqBy } from "es-toolkit"
+
 import type { ExtraArtist, TrackItem } from "../types"
 import { cleanSearchText, normalizePosition, normalizeText } from "./text"
 
@@ -38,7 +40,7 @@ export const PERFORMANCE_ROLE_PATTERNS = [
   "harp",
   "harmonica",
   "performer",
-]
+] as const
 
 export type PersonTrackCredit = {
   track: TrackItem
@@ -108,15 +110,8 @@ export function getPersonAlbumCredits(
   return { tracks: personTracks, albumRoles }
 }
 
-function uniqueRoles(roles: string[]) {
-  const seen = new Set<string>()
-  return roles.filter((role) => {
-    const key = normalizeText(role)
-    if (!role || seen.has(key)) return false
-    seen.add(key)
-    return true
-  })
-}
+const uniqueRoles = (roles: string[]) =>
+  uniqBy(roles, normalizeText).filter((role) => normalizeText(role) !== "")
 
 export function findBestTrackMatch(tracks: TrackItem[], query: string) {
   const normalizedQuery = normalizeText(query)
@@ -134,7 +129,7 @@ export function getTrackCredits(
   selectedTrack: TrackItem | undefined,
   tracks: TrackItem[],
   releaseCredits: ExtraArtist[] = []
-) {
+): Credit[] {
   if (!selectedTrack) return []
 
   const directCredits = (selectedTrack.extraartists || []).map((artist) => ({
@@ -175,36 +170,16 @@ export function roleMatchesFilter(role: string, roleFilter: string) {
   )
 }
 
-export function dedupeCredits(credits: Credit[]) {
-  const seen = new Set<string>()
-  return credits.filter((credit) => {
-    const key = [
-      normalizeText(credit.name),
-      normalizeText(credit.role),
-      credit.source,
-    ].join("-")
-    if (seen.has(key)) return false
-    seen.add(key)
-    return true
-  })
-}
+export const dedupeCredits = (credits: Credit[]) =>
+  uniqBy(credits, ({ name, role, source }) =>
+    [normalizeText(name), normalizeText(role), source].join("-")
+  )
 
-export function getRoleFilterOptions(credits: Credit[]) {
-  const rolesByKey = new Map<string, string>()
-
-  dedupeCredits(credits).forEach((credit) => {
-    splitCreditRoles(credit.role)
-      .filter(isPerformanceRole)
-      .forEach((role) => {
-        const key = normalizeText(role)
-        if (key && !rolesByKey.has(key)) {
-          rolesByKey.set(key, role)
-        }
-      })
-  })
-
-  return [...rolesByKey.values()]
-}
+/** Every performance role in the credits once, as first written. */
+export const getRoleFilterOptions = (credits: Credit[]) =>
+  uniqueRoles(
+    credits.flatMap(({ role }) => splitCreditRoles(role)).filter(isPerformanceRole)
+  )
 
 export function creditAppliesToTrack(
   creditTracks: string | undefined,
@@ -214,33 +189,24 @@ export function creditAppliesToTrack(
   if (!creditTracks) return true
 
   const position = normalizePosition(selectedTrack.position)
-  const allPositions = tracks.map((track) => normalizePosition(track.position))
-  const segments = creditTracks.split(",").map((segment) => segment.trim())
+  const positions = tracks.map((track) => normalizePosition(track.position))
 
-  return segments.some((segment) => {
-    const normalizedSegment = normalizePosition(segment)
-    if (normalizedSegment === position) return true
-    if (!/\bto\b/i.test(segment) && !segment.includes("-")) return false
+  return creditTracks.split(",").some((segment) => {
+    if (normalizePosition(segment) === position) return true
 
+    // "A1 to B2" and "A1-B2" cover every track between both ends.
     const [start, end] = segment
       .split(/\s+to\s+|-/i)
-      .map((value) => normalizePosition(value))
-    const startIndex = allPositions.indexOf(start)
-    const endIndex = allPositions.indexOf(end)
-    const targetIndex = allPositions.indexOf(position)
+      .map((value) => positions.indexOf(normalizePosition(value)))
+    if (start === undefined || end === undefined || start < 0 || end < 0) return false
 
-    return (
-      startIndex >= 0 &&
-      endIndex >= 0 &&
-      targetIndex >= Math.min(startIndex, endIndex) &&
-      targetIndex <= Math.max(startIndex, endIndex)
+    return inRange(
+      positions.indexOf(position),
+      Math.min(start, end),
+      Math.max(start, end) + 1
     )
   })
 }
 
-function splitCreditRoles(role: string) {
-  return role
-    .split(/\s*(?:,|;|\/|&|\band\b)\s*/i)
-    .map(cleanSearchText)
-    .filter(Boolean)
-}
+const splitCreditRoles = (role: string) =>
+  compact(role.split(/\s*(?:,|;|\/|&|\band\b)\s*/i).map(cleanSearchText))

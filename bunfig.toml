@@ -1,0 +1,4 @@
+[install]
+# Do not resolve versions published less than 3 days ago: most malicious
+# releases are found and unpublished within that window.
+minimumReleaseAge = 259200

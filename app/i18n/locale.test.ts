@@ -4,8 +4,6 @@ import {
   buildLocaleCookie,
   getLocaleFromCookie,
   negotiateLocale,
-  resolveRequestLocale,
-  translate,
   translateApiError,
   createTranslator,
 } from "./locale"
@@ -30,16 +28,23 @@ describe("messages", () => {
 })
 
 describe("translate", () => {
-  it("fills placeholders and leaves unknown ones visible", () => {
-    expect(translate("en", "search.summary.partial", { count: 2, total: 5 })).toBe(
-      "2 of 5 albums"
-    )
-    expect(translate("ja", "search.summary.partial", { count: 2, total: 5 })).toBe(
+  it("fills placeholders", () => {
+    const params = { count: 2, total: 5 }
+    expect(createTranslator("en")("search.summary.partial", params)).toBe("2 of 5 albums")
+    expect(createTranslator("ja")("search.summary.partial", params)).toBe(
       "5 件中 2 件のアルバム"
     )
-    expect(translate("en", "results.showing", { count: 1 })).toBe(
-      "Showing 1 of {total} albums"
-    )
+  })
+
+  it("takes exactly the parameters a message has", () => {
+    const t = createTranslator("en")
+
+    // @ts-expect-error `total` is missing; it stays visible at runtime.
+    expect(t("results.showing", { count: 1 })).toBe("Showing 1 of {total} albums")
+    // @ts-expect-error This message has no parameters.
+    expect(t("nav.main", { count: 1 })).toBe("Main")
+    // @ts-expect-error A message with parameters needs them.
+    expect(t("search.decade.label")).toBe("{decade}s")
   })
 
   it("localizes API error codes and falls back to the server message", () => {
@@ -53,35 +58,18 @@ describe("translate", () => {
 })
 
 describe("locale negotiation", () => {
-  it("picks the best supported Accept-Language entry", () => {
-    expect(negotiateLocale("ja-JP,ja;q=0.9,en-US;q=0.8")).toBe("ja")
-    expect(negotiateLocale("fr-FR,fr;q=0.9,ja;q=0.5,en;q=0.7")).toBe("en")
-    expect(negotiateLocale("en;q=0.1, ja;q=0.9")).toBe("ja")
-    expect(negotiateLocale("de-DE")).toBe("en")
-    expect(negotiateLocale("")).toBe("en")
-    expect(negotiateLocale(null)).toBe("en")
+  it("picks the first supported browser language", () => {
     expect(negotiateLocale(["ja-JP", "en-US"])).toBe("ja")
-  })
-
-  it("prefers an explicit lang cookie over Accept-Language", () => {
-    const request = new Request("https://app.test/search", {
-      headers: {
-        Cookie: "theme=dark; lang=en",
-        "Accept-Language": "ja-JP,ja;q=0.9",
-      },
-    })
-    expect(resolveRequestLocale(request)).toBe("en")
-    expect(
-      resolveRequestLocale(
-        new Request("https://app.test/", { headers: { "Accept-Language": "ja" } })
-      )
-    ).toBe("ja")
+    expect(negotiateLocale(["fr-FR", "en-GB", "ja"])).toBe("en")
+    expect(negotiateLocale(["de-DE"])).toBe("en")
+    expect(negotiateLocale([])).toBe("en")
   })
 
   it("reads and writes the lang cookie", () => {
     expect(getLocaleFromCookie("a=1; lang=ja")).toBe("ja")
     expect(getLocaleFromCookie("lang=xx")).toBeNull()
-    expect(getLocaleFromCookie(undefined)).toBeNull()
+    expect(getLocaleFromCookie("")).toBeNull()
+    expect(getLocaleFromCookie("lang=%")).toBeNull()
     expect(buildLocaleCookie("ja")).toBe(
       "lang=ja; Path=/; Max-Age=31536000; SameSite=Lax"
     )

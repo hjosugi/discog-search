@@ -11,6 +11,7 @@ import {
   Text,
   VStack,
 } from "@chakra-ui/react"
+import { uniqBy } from "es-toolkit"
 import { useEffect, useMemo, useState } from "react"
 import { Link as RouterLink, useFetcher } from "react-router"
 
@@ -52,7 +53,7 @@ export function OtherVersions({
   const data = fetcher.data
 
   useEffect(() => {
-    load(`/masters/${masterId}/versions`)
+    void load(`/masters/${masterId}/versions`)
   }, [load, masterId])
 
   useEffect(() => {
@@ -63,13 +64,9 @@ export function OtherVersions({
         current?.masterId === masterId && data.pagination.page > 1
           ? current.versions
           : []
-      const seen = new Set(previous.map((version) => version.id))
       return {
         masterId,
-        versions: [
-          ...previous,
-          ...data.versions.filter((version) => !seen.has(version.id)),
-        ],
+        versions: uniqBy([...previous, ...data.versions], (version) => version.id),
         page: data.pagination.page,
         totalPages: data.pagination.totalPages,
         totalItems: data.pagination.totalItems,

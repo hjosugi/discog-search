@@ -90,8 +90,7 @@ describe("rankSearchResults", () => {
         result({ id: 2, title: "Album 1972", year: "1972" }),
         result({ id: 3, title: "Album 1959", year: "1959" }),
       ],
-      { credit: "", song: "", genre: "" },
-      { sort: "year_desc" }
+      { credit: "", song: "", genre: "", sort: "year_desc" }
     )
 
     expect(ranked.map((item) => item.id)).toEqual([2, 1, 3])
@@ -104,8 +103,7 @@ describe("rankSearchResults", () => {
         result({ id: 2, title: "Album without year" }),
         result({ id: 3, title: "Album 1959", year: "1959" }),
       ],
-      { credit: "", song: "", genre: "" },
-      { sort: "year_asc" }
+      { credit: "", song: "", genre: "", sort: "year_asc" }
     )
 
     expect(ranked.map((item) => item.id)).toEqual([3, 1, 2])

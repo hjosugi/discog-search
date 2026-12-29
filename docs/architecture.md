@@ -100,9 +100,7 @@ app/routes/search._index.tsx
       -> app/server/app.ts
       -> app/server/data.ts
         -> searchDiscogsAlbums()
-          -> buildSearchParams()
-          -> fetchSearchPages()
-            -> ctx.discogs.search()
+          -> ctx.discogs.search() for each page
         -> rankSearchResults()
 
 app/components/ResultList.tsx
@@ -124,7 +122,7 @@ slower and more specific track/role inspection.
 
 Recent searches are client-only state in `app/hooks/useSearchHistory.ts`.
 Search criteria are loaded from and written to `localStorage` after hydration,
-so the server render and first client render both start without history UI.
+so the prerendered page and first client render both start without history UI.
 History entries store the URL-runnable criteria, dedupe identical searches by
 moving them to the front, and keep the latest 10 entries.
 
@@ -252,9 +250,10 @@ The Elysia app exposes:
 The Discogs layer lives in `app/server/discogs/`:
 
 - `client.ts` is the low-level HTTP client. It adds `DISCOGS_TOKEN` auth (with
-  key/secret fallback), builds query strings, caches responses for 10 minutes,
-  coalesces duplicate in-flight requests, applies a cooldown after HTTP 429
-  responses, and reads at most 2 KB of Discogs error bodies.
+  key/secret fallback), builds query strings, caches decoded responses,
+  coalesces duplicate in-flight requests, gives up after 10 seconds, applies a
+  cooldown of at most 5 minutes after HTTP 429 responses, and reads at most
+  2 KB of Discogs error bodies.
 - `cache.ts` holds the cache backends behind one `DiscogsCacheStore`
   interface (response get/put plus the shared `rateLimitedUntil`).
   `createDiscogsCache(env)` layers the per-isolate memory store over a shared
@@ -262,12 +261,16 @@ The Discogs layer lives in `app/server/discogs/`:
   API (`caches.default`, shared per data center, no binding needed), otherwise
   memory only (Vitest, plain Vite dev). KV keys are SHA-256 hashes of the
   Discogs URL; KV TTLs are clamped to KV's 60 second minimum while the stored
-  expiry keeps the real 10 minute / cooldown deadlines. A failing shared store
+  expiry keeps the real response / cooldown deadlines. Memory holds at most
+  200 responses. A failing shared store
   is logged and treated as a miss. Cached responses are served even during a
   429 cooldown; only uncached requests fail fast with `DiscogsRateLimitError`.
-- `api.ts` exposes typed endpoint functions (`search`, `getMaster`,
-  `getRelease`). Each validates the JSON payload against a TypeBox schema from
-  `schemas.ts`; `app/types.ts` re-exports the types derived from those schemas.
+- `api.ts` lists the endpoints in one table (path, schema, and cache time) and
+  derives the typed functions `search`, `getMaster`, `getRelease`, and
+  `getMasterVersions` from it. Searches are cached for 10 minutes and album
+  records for 60. Each payload is validated against a TypeBox schema from
+  `schemas.ts`, which also drops the fields the app does not use;
+  `app/types.ts` re-exports the types derived from those schemas.
 - `errors.ts` defines `DiscogsFetchError` (any failed request),
   `DiscogsRateLimitError` (HTTP 429 or an active cooldown), and
   `DiscogsResponseError` (payload failed schema validation, surfaced as 502).
@@ -275,15 +278,52 @@ The Discogs layer lives in `app/server/discogs/`:
   `ctx.discogs`.
 
 Rate limiting is an error, not a special response shape: the client throws
-`DiscogsRateLimitError`, and `toApiError()` in `app/server/data.ts` is the one
-place that maps Discogs errors to an HTTP status, a stable error `code`
-(`discogs_auth`, `discogs_rate_limited`, `discogs_not_found`,
-`discogs_bad_response`, `discogs_error`, `bad_request`, `internal`), and the
-user-facing message. Search keeps already loaded result pages when only a later
-page is rate limited and reports the rate limit alongside them.
+`DiscogsRateLimitError`, and `toApiErrorCode()` in `app/server/errors.ts` is
+the one place that maps errors to a stable `code`. The `API_ERRORS` table in
+`app/utils/apiErrors.ts` gives every code its HTTP status and message, and the
+types used by the server, the client, and the translations derive from it.
+`data.ts` therefore has no error handling: a failure rejects, and the app's
+single `onError` hook turns it into a response. Search keeps already loaded
+result pages when only a later page is rate limited and reports the rate limit
+alongside them.
 
 This keeps API failures from becoming application crashes and reduces repeat
 calls during typing and navigation.
+
+## Security
+
+- **Page headers.** `scripts/write-headers.ts` runs after the build and writes
+  `build/client/_headers`. The content security policy allows only the
+  prerendered page's own inline scripts, by hash, so injected scripts do not
+  run. Styles need `'unsafe-inline'` because Emotion adds `<style>` elements at
+  runtime. The file also sets HSTS, `nosniff`, and frame, referrer, and
+  permissions policies, and lets browsers keep the content-hashed files in
+  `/assets` for a year.
+- **API headers.** Cloudflare does not apply `_headers` to Worker responses, so
+  the Elysia app sets its own (`app/server/securityHeaders.ts`).
+- **Input.** Text parameters are limited to 200 characters. Ids must be plain
+  numbers, so a request cannot reach other Discogs paths with the app's token.
+- **Rate limit.** The `API_RATE_LIMITER` binding allows about 120 API calls per
+  minute for each client IP address. Cloudflare counts per location, so this
+  protects the shared Discogs quota but is not an exact quota. People behind
+  one address share it.
+- **Errors.** Responses carry only a code and a fixed message. Discogs error
+  details go to the Worker log.
+
+## Type-level conventions
+
+Facts are written once as data, and types follow from them:
+
+- `SEARCH_FIELDS` (`app/utils/searchState.ts`) defines the search parameters;
+  the URL parser, the form, the history, and the API schema use its types.
+- `API_ERRORS`, the Discogs `ENDPOINTS` table, and `SAMPLE_SEARCHES` work the
+  same way through `as const satisfies`.
+- `t()` reads the `{placeholders}` of each message at compile time: a missing
+  or misspelled parameter does not compile, nor does a Japanese text whose
+  placeholders differ from the English one.
+- Data flows through pure functions. es-toolkit supplies the helpers (`flow`,
+  `uniqBy`, `mapValues`, `partition`); effects stay in routes, hooks, and the
+  Discogs client.
 
 ## Accessibility
 
@@ -335,8 +375,8 @@ calls during typing and navigation.
 
 The UI ships in English and Japanese. Dictionaries live in
 `app/i18n/messages.ts`; `en` defines the keys and `ja` must provide all of them
-with the same `{placeholders}` (a unit test enforces both). `app/i18n/locale.ts`
-has the pure helpers (`translate`, `negotiateLocale`, cookie parsing, number
+with the same `{placeholders}` (the compiler enforces both). `app/i18n/locale.ts`
+has the pure helpers (`createTranslator`, `negotiateLocale`, cookie parsing, number
 and date formatting), and `app/i18n/I18nProvider.tsx` exposes `useI18n()`
 (`t`, `locale`, `setLocale`, `formatNumber`, `formatDate`).
 
@@ -344,20 +384,16 @@ Locale resolution:
 
 1. An explicit choice from the header language selector is stored in the
    `lang` cookie (one year).
-2. Otherwise the Worker negotiates `Accept-Language`. Because the app is an SPA
-   whose `index.html` is prerendered, the Worker rewrites the HTML shell's
-   `<html lang>` and `data-locale` for every HTML response
-   (`app/server/html.ts`, with `Vary: Cookie, Accept-Language`).
-3. Without the Worker (plain Vite dev) the client falls back to
-   `navigator.languages`.
+2. Otherwise the client picks the first supported entry of
+   `navigator.languages`. The Worker takes no part in this, so every page can be
+   served as a static file.
 
 The locale is kept in a small external store so the prerendered English shell
 hydrates without a mismatch and switches right after hydration; `<html lang>`
 follows the selected locale. Route `meta()` functions use `getActiveLocale()`.
 
-API errors carry a stable `code` (see `toApiError()`), and the UI shows the
-localized text for that code via `translateApiError()`, falling back to the
-English server message for unknown codes. Discogs data (titles, names, roles,
+API errors carry a stable `code`, and the UI shows the localized text for that
+code via `translateApiError()`, falling back to the page's general error text. Discogs data (titles, names, roles,
 formats) is shown as Discogs returns it.
 
 ## Styling
@@ -393,31 +429,19 @@ paint, so there is no light flash for dark-mode users. The root `ErrorBoundary`
 renders inside the same app shell, so 404 and unexpected-error pages are
 themed too.
 
-## React Router v7
+## React Router
 
-The app runs on React Router v7 Framework Mode in SPA mode with a custom Elysia
-Worker API. The important framework pieces are:
+The app runs on React Router v8 Framework Mode in SPA mode (`ssr: false`) with
+a custom Elysia Worker API:
 
-- `react-router build` for SPA assets.
-- `wrangler dev --config wrangler.jsonc` for the full local Worker/API server.
-- `reactRouter()` in `vite.config.ts`.
-- `app/routes.ts` config routes via `@react-router/dev/routes`.
-- `react-router.config.ts` for framework config and v8 future flags.
-- `HydratedRouter` for the client entry and a small Web Streams
-  `entry.server.tsx` used by React Router to prerender the SPA fallback.
-- Vite 6 is used because `v8_viteEnvironmentApi` requires Vite 6 or newer.
-- Node 20+ is required.
-- TypeScript uses bundler module resolution and generated React Router route
-  types.
+- `react-router build` creates the SPA assets and prerenders `index.html`.
+- `wrangler dev --config wrangler.jsonc` is the full local Worker/API server.
+- `app/routes.ts` configures the routes via `@react-router/dev/routes`.
+- `HydratedRouter` is the client entry, and a small Web Streams
+  `entry.server.tsx` is used only to prerender the SPA fallback.
 
-The enabled future flags are:
-
-- `v8_middleware`
-- `v8_splitRouteModules`
-- `v8_viteEnvironmentApi`
-- `v8_trailingSlashAwareDataRequests`
-
-The app no longer uses `react-router-serve` or React Router SSR for runtime
-requests. Cloudflare static assets are bound as `env.ASSETS` with
-`not_found_handling = "single-page-application"`, and non-API requests fall
-through to that asset binding.
+There is no server rendering at runtime. Cloudflare serves the static assets
+itself, with `not_found_handling = "single-page-application"` for page URLs, and
+only `/api/*` reaches the Worker. A missing file under `/assets/` is therefore
+answered with `index.html` too, which is why `_headers` lists the existing
+asset files one by one instead of caching `/assets/*`.

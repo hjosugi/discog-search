@@ -12,7 +12,7 @@ export function TrackList({
 }: {
   location: DetailLocation
   tracks: TrackItem[]
-  selectedPosition?: string
+  selectedPosition?: string | undefined
 }) {
   return (
     <VStack

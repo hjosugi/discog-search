@@ -8,6 +8,7 @@ import {
   toggleFavorite,
   type FavoriteAlbum,
   type FavoriteAlbumInput,
+  type FavoriteId,
 } from "../utils/favorites"
 
 /**
@@ -78,7 +79,7 @@ export function createFavoritesStore(storage: FavoritesStorage) {
   return {
     getSnapshot: load,
     getServerSnapshot: () => emptyEntries,
-    subscribe(listener: () => void) {
+    subscribe: (listener: () => void) => {
       listeners.add(listener)
       stopStorageSubscription ??= storage.subscribe(() => {
         entries = storage.read()
@@ -92,15 +93,9 @@ export function createFavoritesStore(storage: FavoritesStorage) {
         }
       }
     },
-    toggle(album: FavoriteAlbumInput) {
-      update(toggleFavorite(load(), album))
-    },
-    remove(album: { id: string; kind: FavoriteAlbum["kind"] }) {
-      update(removeFavorite(load(), album))
-    },
-    clear() {
-      update([])
-    },
+    toggle: (album: FavoriteAlbumInput) => update(toggleFavorite(load(), album)),
+    remove: (album: FavoriteId) => update(removeFavorite(load(), album)),
+    clear: () => update([]),
   }
 }
 
@@ -113,8 +108,7 @@ export function useFavorites() {
     favoritesStore.getServerSnapshot
   )
   const isFavorite = useCallback(
-    (album: { id: string; kind: FavoriteAlbum["kind"] }) =>
-      isFavoriteAlbum(entries, album),
+    (album: FavoriteId) => isFavoriteAlbum(entries, album),
     [entries]
   )
 

@@ -50,11 +50,11 @@ export function writeColorModePreference(preference: ColorModePreference) {
 }
 
 export function systemPrefersDark() {
-  return typeof window !== "undefined" && window.matchMedia?.(DARK_QUERY).matches
+  return typeof window !== "undefined" && window.matchMedia(DARK_QUERY).matches
 }
 
 export function subscribeToSystemColorMode(onChange: (isDark: boolean) => void) {
-  if (typeof window === "undefined" || !window.matchMedia) return () => {}
+  if (typeof window === "undefined") return () => {}
   const query = window.matchMedia(DARK_QUERY)
   const handleChange = (event: MediaQueryListEvent) => onChange(event.matches)
   query.addEventListener("change", handleChange)

@@ -80,13 +80,13 @@ release-level credit に `tracks` 範囲がある場合は、その範囲が sel
 
 Discogs API 呼び出しは `app/server/discogs/` に集約しています。
 
-- `client.ts`: `DISCOGS_TOKEN` (または `DISCOGS_API_KEY` / `DISCOGS_API_SECRET`) による auth、query parameter の組み立て、10 分の response cache、同じ URL への同時 request の coalescing、HTTP 429 のあとの cooldown、error body の読み取り上限
+- `client.ts`: `DISCOGS_TOKEN` (または `DISCOGS_API_KEY` / `DISCOGS_API_SECRET`) による auth、query parameter の組み立て、response cache (検索 10 分、アルバム 60 分)、10 秒の timeout、同じ URL への同時 request の coalescing、HTTP 429 のあとの cooldown (最長 5 分)、error body の読み取り上限
 - `cache.ts`: cache の保存先。isolate 内の memory の上に共有ストアを重ねる。`DISCOGS_CACHE` KV binding があれば Workers KV (全リージョン共有)、なければ Cache API (`caches.default`、データセンター単位で共有、binding 不要)、どちらもない環境 (Vitest など) は memory のみ。429 の cooldown (`rateLimitedUntil`) も同じストアで isolate をまたいで共有する
-- `api.ts`: `search` / `getMaster` / `getRelease` の型付き関数。Discogs の JSON は `schemas.ts` の TypeBox schema で検証してから返す (`app/types.ts` の型も schema から導出)
+- `api.ts`: endpoint の一覧表 (path・schema・cache 時間) と、そこから型ごと導いた `search` / `getMaster` / `getRelease` / `getMasterVersions`。Discogs の JSON は `schemas.ts` の TypeBox schema で検証してから返す (`app/types.ts` の型も schema から導出)
 - `errors.ts`: `DiscogsFetchError` / `DiscogsRateLimitError` (429 と cooldown 中) / `DiscogsResponseError` (schema 不一致、502 扱い)
 - `index.ts`: typed API を `ctx.discogs` として渡す Elysia plugin
 
-rate limit は `{ results: [], rateLimited: true }` のような特殊な戻り値ではなく `DiscogsRateLimitError` として throw します。HTTP status・error code・表示用 message への変換は `app/server/data.ts` の `toApiError()` 1 か所で行います。
+rate limit は `{ results: [], rateLimited: true }` のような特殊な戻り値ではなく `DiscogsRateLimitError` として throw します。error code への変換は `app/server/errors.ts` の `toApiErrorCode()`、code ごとの HTTP status と message は `app/utils/apiErrors.ts` の `API_ERRORS` の 1 か所で決めます。
 
 これにより、入力中の suggestions や同じ検索の再実行で Discogs を叩きすぎないようにしています。
 
@@ -101,9 +101,9 @@ React Router SPA の `clientLoader` から Eden Treaty で `/api/suggestions`
 return { suggestions }
 ```
 
-## React Router v7 Framework Mode
+## React Router v8 Framework Mode
 
-この app は React Router v7 Framework Mode の SPA mode と Elysia API に移行済みです。
+この app は React Router v8 Framework Mode の SPA mode と Elysia API に移行済みです。
 
 済んでいること:
 
@@ -113,8 +113,8 @@ return { suggestions }
 - `app/routes.ts` で config routes を定義
 - entry file は `HydratedRouter` と SPA fallback 用の小さい `entry.server.tsx` を使用
 - `@remix-run/*` import は React Router package へ移行
-- Vite 6 を使用
-- React Router v8 future flags を有効化
+- Vite 8 を使用
+- ページと静的ファイルは Worker を起動せずに配信し、`/api/*` だけを Worker で処理
 - deprecated `json()` helper の削除
 - route loader の Discogs access を Elysia API + Eden Treaty に移動
 

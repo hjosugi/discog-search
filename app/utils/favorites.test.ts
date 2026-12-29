@@ -56,7 +56,7 @@ describe("favorites", () => {
       entries = addFavorite(entries, { ...nefertiti, id: String(index) }, index)
     }
     expect(entries).toHaveLength(MAX_FAVORITES)
-    expect(entries[0].id).toBe(String(MAX_FAVORITES + 4))
+    expect(entries[0]?.id).toBe(String(MAX_FAVORITES + 4))
   })
 
   it("parses stored data defensively", () => {
