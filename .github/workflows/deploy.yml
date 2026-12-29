@@ -7,30 +7,55 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 # Avoid overlapping deploys
 concurrency:
   group: deploy-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  deploy:
+  credentials:
     if: >-
-      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_dispatch' &&
+       github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_run' &&
        github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_repository.full_name == github.repository &&
        github.event.workflow_run.head_branch == 'main' &&
        github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    timeout-minutes: 2
+    permissions: {}
+    outputs:
+      available: ${{ steps.check.outputs.available }}
     steps:
-      - uses: actions/checkout@v7
+      - id: check
+        env:
+          AVAILABLE: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && secrets.CLOUDFLARE_ACCOUNT_ID != '' && secrets.DISCOGS_TOKEN != '' }}
+        run: |
+          echo "available=$AVAILABLE" >> "$GITHUB_OUTPUT"
+          if [ "$AVAILABLE" != true ]; then
+            echo "::warning::Not deployed: set the CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, and DISCOGS_TOKEN repository secrets."
+          fi
+
+  deploy:
+    needs: credentials
+    if: needs.credentials.outputs.available == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Puts the site's URL on the repository page and in the deployment list.
+    environment:
+      name: production
+      url: ${{ steps.deploy.outputs.deployment-url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.5
 
@@ -38,30 +63,16 @@ jobs:
 
       - run: bun run build
 
-      - name: Check deploy credentials
-        id: deploy-creds
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          DISCOGS_TOKEN: ${{ secrets.DISCOGS_TOKEN }}
-        run: |
-          if [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ] && [ -n "$DISCOGS_TOKEN" ]; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Skipping Cloudflare deploy because one or more deploy secrets are not configured."
-          fi
-
-      # Deploys the prebuilt Worker (wrangler auto-uses build/server via the
-      # Cloudflare Vite plugin) and (re)applies the DISCOGS_TOKEN secret from
-      # the GitHub secret so Cloudflare is the single source of truth.
+      # Bundles and deploys the Worker with build/client as its assets, and
+      # (re)applies the DISCOGS_TOKEN secret from the GitHub secret, which is
+      # the single source of truth.
       - name: Deploy
-        if: steps.deploy-creds.outputs.available == 'true'
-        uses: cloudflare/wrangler-action@v4
+        id: deploy
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: deploy
+          command: deploy --config wrangler.jsonc
           secrets: |
             DISCOGS_TOKEN
         env:

@@ -5,11 +5,11 @@ import type {
   TrackItem,
 } from "../types"
 import { createTranslator, type Locale } from "../i18n/locale"
+import type { DetailKind, ReleaseApiData } from "../server/data"
+import { withQuery } from "./href"
 import { buildPageMeta, compactText } from "./pageMeta"
 import { normalizeText } from "./text"
 import { findBestTrackMatch } from "./trackCredits"
-
-export type DetailKind = "master" | "release"
 
 export type DetailLocation = {
   detailId: string
@@ -18,6 +18,9 @@ export type DetailLocation = {
   backQuery: string
 }
 
+/** What the album page keeps in its URL besides the search it came from. */
+type DetailParam = "track" | "role"
+
 /**
  * Builds a link to the same album detail page with some query parameters
  * changed (`null` removes one). The search context in `backQuery` is kept so
@@ -25,21 +28,16 @@ export type DetailLocation = {
  */
 export function buildDetailHref(
   { detailId, detailKind, backQuery }: DetailLocation,
-  changes: Record<string, string | null>
+  changes: Partial<Record<DetailParam, string | null>>
 ) {
-  const params = new URLSearchParams(backQuery)
-
-  for (const [key, value] of Object.entries(changes)) {
-    if (value === null) {
-      params.delete(key)
-    } else {
-      params.set(key, value)
-    }
-  }
-  if (detailKind === "release") params.set("kind", "release")
-
-  const queryString = params.toString()
-  return `/search/${detailId}${queryString ? `?${queryString}` : ""}`
+  const params = new URLSearchParams(
+    Object.entries({
+      ...Object.fromEntries(new URLSearchParams(backQuery)),
+      ...changes,
+      ...(detailKind === "release" && { kind: "release" }),
+    }).flatMap(([key, value]) => (value === null ? [] : [[key, value]]))
+  )
+  return withQuery(`/search/${detailId}`, params)
 }
 
 /**
@@ -50,7 +48,7 @@ export function buildVersionHref(releaseId: number, backQuery: string) {
   const params = new URLSearchParams(backQuery)
   params.delete("track")
   params.set("kind", "release")
-  return `/search/${releaseId}?${params.toString()}`
+  return withQuery(`/search/${releaseId}`, params)
 }
 
 /** The Discogs master that groups this album's versions, if there is one. */
@@ -63,14 +61,11 @@ export function getMasterId(
   return detailKind === "master" ? master.id : null
 }
 
-export function buildSearchListHref(backQuery: string) {
-  return `/search${backQuery ? `?${backQuery}` : ""}`
-}
+export const buildSearchListHref = (backQuery: string) =>
+  withQuery("/search", new URLSearchParams(backQuery))
 
-export function buildCreditSearchPath(name: string) {
-  const params = new URLSearchParams({ credit: name })
-  return `/search?${params.toString()}`
-}
+export const buildCreditSearchPath = (credit: string) =>
+  withQuery("/search", new URLSearchParams({ credit }))
 
 export function getCoverImage(release: DiscogsRelease, master: DiscogsMaster) {
   return release.images?.[0]?.uri || master.images?.[0]?.uri || null
@@ -119,12 +114,10 @@ export function pickSelectedTrack(
 
 export function buildAlbumPageMeta(
   data:
-    | {
-        master: DiscogsMaster
-        release: DiscogsRelease
-        searchQuery: string
-        selectedTrackPosition: string | null
-      }
+    | Pick<
+        ReleaseApiData,
+        "master" | "release" | "searchQuery" | "selectedTrackPosition"
+      >
     | undefined,
   locale: Locale = "en"
 ) {

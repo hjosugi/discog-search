@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { createDiscogsApi } from "./api"
 import { createMemoryCacheStore } from "./cache"
-import { createDiscogsClient } from "./client"
+import { createDiscogsClient, type DiscogsPath } from "./client"
 import {
   DiscogsFetchError,
   DiscogsRateLimitError,
@@ -23,8 +23,8 @@ describe("Discogs client", () => {
     const fetchMock = stubFetch(() => Response.json({ id: 1, title: "Cached" }))
     const client = freshClient()
 
-    await client.request("masters/1")
-    await client.request("masters/1")
+    await client.request(rawRequest("masters/1"))
+    await client.request(rawRequest("masters/1"))
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
@@ -40,16 +40,49 @@ describe("Discogs client", () => {
     const client = freshClient()
 
     const first = (await client
-      .request("masters/1")
+      .request(rawRequest("masters/1"))
       .catch((error: unknown) => error)) as DiscogsRateLimitError
     expect(first).toBeInstanceOf(DiscogsRateLimitError)
     expect(first.status).toBe(429)
     expect(first.retryAt).toBeGreaterThan(Date.now() + 50_000)
 
-    await expect(client.request("masters/2")).rejects.toBeInstanceOf(
+    await expect(client.request(rawRequest("masters/2"))).rejects.toBeInstanceOf(
       DiscogsRateLimitError
     )
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it("caps the cooldown a Retry-After header can ask for", async () => {
+    stubFetch(
+      () => new Response("", { status: 429, headers: { "Retry-After": "86400" } })
+    )
+
+    const error = await freshClient()
+      .request(rawRequest("masters/1"))
+      .catch((value: unknown) => value)
+
+    expect(error).toBeInstanceOf(DiscogsRateLimitError)
+    expect((error as DiscogsRateLimitError).retryAt).toBeLessThanOrEqual(
+      Date.now() + 300_000
+    )
+  })
+
+  it("reports network failures and truncates huge error bodies", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockRejectedValueOnce(new TypeError("network down"))
+        .mockResolvedValueOnce(new Response("x".repeat(100_000), { status: 500 }))
+    )
+    const client = freshClient()
+    const fail = () =>
+      client.request(rawRequest("masters/1")).catch((value: unknown) => value)
+
+    expect(await fail()).toMatchObject({ name: "DiscogsFetchError", status: 502 })
+    const error = (await fail()) as DiscogsFetchError
+    expect(error.status).toBe(500)
+    expect(error.message.length).toBeLessThan(2200)
   })
 
   it("throws DiscogsFetchError for other HTTP failures", async () => {
@@ -57,7 +90,7 @@ describe("Discogs client", () => {
     const client = freshClient()
 
     const error = (await client
-      .request("masters/404")
+      .request(rawRequest("masters/404"))
       .catch((value: unknown) => value)) as DiscogsFetchError
 
     expect(error).toBeInstanceOf(DiscogsFetchError)
@@ -93,11 +126,32 @@ describe("Discogs API schemas", () => {
     expect(release.extraartists?.[0]).toEqual({ name: "Elvin Jones", role: "Drums" })
   })
 
+  it("reports a success response that is not JSON as unusable", async () => {
+    stubFetch(() => new Response("<html>maintenance</html>"))
+
+    await expect(freshClient().request(rawRequest("masters/1"))).rejects.toBeInstanceOf(
+      DiscogsResponseError
+    )
+  })
+
+  it("drops fields the app does not use", async () => {
+    stubFetch(() =>
+      Response.json({ id: 7, title: "Speak No Evil", identifiers: [{ type: "Barcode" }] })
+    )
+
+    expect(await createDiscogsApi(freshClient()).getRelease(7)).toEqual({
+      id: 7,
+      title: "Speak No Evil",
+    })
+  })
+
   it("rejects payloads that do not match the schema", async () => {
     stubFetch(() => Response.json({ id: "not-a-number", title: 42 }))
     const api = createDiscogsApi(freshClient())
 
-    const error = await api.getMaster(9).catch((value) => value)
+    const error = (await api
+      .getMaster(9)
+      .catch((value: unknown) => value)) as DiscogsResponseError
 
     expect(error).toBeInstanceOf(DiscogsResponseError)
     expect(error.status).toBe(502)
@@ -119,6 +173,12 @@ describe("Discogs API schemas", () => {
       { id: 1, title: "Artist - Title", year: "1966", thumb: "" },
     ])
   })
+})
+
+const rawRequest = (path: DiscogsPath) => ({
+  path,
+  ttlMs: 60_000,
+  decode: (value: unknown) => value,
 })
 
 function freshClient() {

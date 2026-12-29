@@ -32,7 +32,7 @@ export function PersonCreditsPanel({
   person: string
   credits: PersonAlbumCredits | null
   totalTracks: number
-  selectedPosition?: string
+  selectedPosition?: string | undefined
   location: DetailLocation
 }) {
   const [isExpanded, setIsExpanded] = useState(false)

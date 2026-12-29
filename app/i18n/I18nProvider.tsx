@@ -14,7 +14,6 @@ import {
   formatDate,
   formatNumber,
   getLocaleFromCookie,
-  isLocale,
   negotiateLocale,
   type Locale,
   type Translate,
@@ -30,17 +29,13 @@ type I18nContextValue = {
 
 /**
  * Initial client locale: an explicit choice in the `lang` cookie, else the
- * locale the Worker negotiated from Accept-Language and wrote into
- * `<html data-locale>`, else the browser languages (plain Vite dev, where no
- * Worker rewrites the HTML).
+ * browser languages.
  */
 export function detectClientLocale(): Locale {
   if (typeof document === "undefined") return DEFAULT_LOCALE
 
-  const negotiated = document.documentElement.dataset.locale
   return (
-    getLocaleFromCookie(document.cookie) ??
-    (isLocale(negotiated) ? negotiated : negotiateLocale(navigator.languages))
+    getLocaleFromCookie(document.cookie) ?? negotiateLocale(navigator.languages)
   )
 }
 

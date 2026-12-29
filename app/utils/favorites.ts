@@ -1,4 +1,8 @@
-import type { DetailKind } from "./albumDetail"
+import { compact, uniqBy } from "es-toolkit"
+
+import type { DetailKind } from "../server/data"
+import { withQuery } from "./href"
+import { defined, isOneOf, isRecord } from "./object"
 
 export type FavoriteAlbum = {
   /** Discogs master or release id used by the detail route. */
@@ -15,17 +19,20 @@ export type FavoriteAlbum = {
 }
 
 export type FavoriteAlbumInput = Omit<FavoriteAlbum, "savedAt">
+export type FavoriteId = Pick<FavoriteAlbum, "id" | "kind">
 
 export const FAVORITES_STORAGE_KEY = "discog-search:favorites"
 export const MAX_FAVORITES = 200
 
-export function getFavoriteKey(album: { id: string; kind: DetailKind }) {
+const isDetailKind = isOneOf(["master", "release"] satisfies DetailKind[])
+
+export function getFavoriteKey(album: FavoriteId) {
   return `${album.kind}:${album.id}`
 }
 
 export function isFavoriteAlbum(
   entries: FavoriteAlbum[],
-  album: { id: string; kind: DetailKind }
+  album: FavoriteId
 ) {
   const key = getFavoriteKey(album)
   return entries.some((entry) => getFavoriteKey(entry) === key)
@@ -49,7 +56,7 @@ export function addFavorite(
 
 export function removeFavorite(
   entries: FavoriteAlbum[],
-  album: { id: string; kind: DetailKind }
+  album: FavoriteId
 ) {
   const key = getFavoriteKey(album)
   return entries.filter((entry) => getFavoriteKey(entry) !== key)
@@ -66,63 +73,47 @@ export function toggleFavorite(
 }
 
 /** Link back to the saved album, restoring the credit/song it was saved with. */
-export function buildFavoriteHref(entry: FavoriteAlbum) {
-  const params = new URLSearchParams()
-  if (entry.credit) params.set("credit", entry.credit)
-  if (entry.song) params.set("song", entry.song)
-  if (entry.kind === "release") params.set("kind", "release")
-
-  const queryString = params.toString()
-  return `/search/${entry.id}${queryString ? `?${queryString}` : ""}`
-}
+export const buildFavoriteHref = ({ id, kind, credit, song }: FavoriteAlbum) =>
+  withQuery(
+    `/search/${id}`,
+    new URLSearchParams({
+      ...(credit && { credit }),
+      ...(song && { song }),
+      ...(kind === "release" && { kind }),
+    })
+  )
 
 /** Parses untrusted stored JSON, dropping malformed entries and duplicates. */
-export function parseFavorites(value: unknown): FavoriteAlbum[] {
-  if (!Array.isArray(value)) return []
-
-  const seen = new Set<string>()
-  const entries: FavoriteAlbum[] = []
-
-  for (const item of value) {
-    const entry = normalizeFavorite(item)
-    if (!entry) continue
-
-    const key = getFavoriteKey(entry)
-    if (seen.has(key)) continue
-    seen.add(key)
-    entries.push(entry)
-  }
-
-  return entries.slice(0, MAX_FAVORITES)
-}
+export const parseFavorites = (value: unknown): FavoriteAlbum[] =>
+  Array.isArray(value)
+    ? uniqBy(compact(value.map(normalizeFavorite)), getFavoriteKey).slice(
+        0,
+        MAX_FAVORITES
+      )
+    : []
 
 function normalizeFavorite(value: unknown): FavoriteAlbum | null {
-  if (!value || typeof value !== "object") return null
+  if (!isRecord(value)) return null
 
-  const entry = value as Record<string, unknown>
-  const id = toText(entry.id)
-  const title = toText(entry.title)
-  const kind = entry.kind === "release" ? "release" : entry.kind === "master" ? "master" : null
+  const id = toText(value.id)
+  const title = toText(value.title)
+  const { kind, savedAt } = value
+  if (!/^\d+$/.test(id) || !title || !isDetailKind(kind)) return null
 
-  if (!/^\d+$/.test(id) || !title || !kind) return null
-
-  return {
+  return defined({
     id,
     kind,
     title,
-    artist: toText(entry.artist) || undefined,
-    year: toText(entry.year) || undefined,
-    thumb: toText(entry.thumb) || undefined,
-    credit: toText(entry.credit) || undefined,
-    song: toText(entry.song) || undefined,
-    savedAt:
-      typeof entry.savedAt === "number" && Number.isFinite(entry.savedAt)
-        ? entry.savedAt
-        : Date.now(),
-  }
+    artist: toText(value.artist) || undefined,
+    year: toText(value.year) || undefined,
+    thumb: toText(value.thumb) || undefined,
+    credit: toText(value.credit) || undefined,
+    song: toText(value.song) || undefined,
+    savedAt: Number.isFinite(savedAt) ? Number(savedAt) : Date.now(),
+  })
 }
 
 function toText(value: unknown) {
-  if (typeof value === "number" && Number.isFinite(value)) return String(value)
+  if (Number.isFinite(value)) return String(value)
   return typeof value === "string" ? value.trim() : ""
 }

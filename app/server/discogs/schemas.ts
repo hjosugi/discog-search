@@ -1,11 +1,13 @@
 import { Type, type Static, type TSchema } from "@sinclair/typebox"
 import { Value } from "@sinclair/typebox/value"
+import { mapValues, pickBy } from "es-toolkit"
 
+import { isRecord } from "../../utils/object"
 import { DiscogsResponseError } from "./errors"
 
 /**
  * Boundary schemas for the Discogs payloads the app reads. They only describe
- * the fields the app uses; extra fields are allowed and passed through. The
+ * the fields the app uses; extra fields are allowed and removed. The
  * TypeScript types in `app/types.ts` are derived from these schemas.
  */
 
@@ -137,8 +139,10 @@ export type MasterVersion = Static<typeof MasterVersionSchema>
 export type MasterVersionsResponse = Static<typeof MasterVersionsResponseSchema>
 
 /**
- * Validates a Discogs JSON payload. `null` values are treated as missing
- * fields first, because Discogs uses both `null` and omission for "no value".
+ * Validates a Discogs JSON payload and keeps only the fields in its schema, so
+ * caches and API responses do not carry the large parts the app never reads.
+ * `null` values are treated as missing fields first, because Discogs uses both
+ * `null` and omission for "no value".
  */
 export function parseDiscogsResponse<T extends TSchema>(
   schema: T,
@@ -147,29 +151,25 @@ export function parseDiscogsResponse<T extends TSchema>(
 ): Static<T> {
   const normalized = dropNulls(value)
 
-  if (Value.Check(schema, normalized)) {
-    return normalized
+  if (!Value.Check(schema, normalized)) {
+    const firstError = Value.Errors(schema, normalized).First()
+    throw new DiscogsResponseError(
+      endpoint,
+      firstError ? `${firstError.path || "/"} ${firstError.message}` : "schema mismatch"
+    )
   }
 
-  const firstError = Value.Errors(schema, normalized).First()
-  const details = firstError
-    ? `${firstError.path || "/"} ${firstError.message}`
-    : "schema mismatch"
-  throw new DiscogsResponseError(endpoint, details)
+  return Value.Clean(schema, normalized)
 }
 
-function dropNulls(value: unknown): unknown {
+const dropNulls = (value: unknown): unknown => {
   if (Array.isArray(value)) {
     return value.filter((item) => item !== null).map(dropNulls)
   }
-
-  if (value && typeof value === "object") {
-    const result: Record<string, unknown> = {}
-    for (const [key, item] of Object.entries(value)) {
-      if (item !== null) result[key] = dropNulls(item)
-    }
-    return result
-  }
-
-  return value
+  return isRecord(value)
+    ? mapValues(
+        pickBy(value, (item) => item !== null),
+        dropNulls
+      )
+    : value
 }

@@ -6,8 +6,16 @@ test("shows an initial guide before searching", async ({ page }) => {
   await expect(
     page.getByRole("heading", { name: "Start with a credit, song, or genre" })
   ).toBeVisible()
-  await expect(page.getByRole("link", { name: "credit: Tony Williams" })).toBeVisible()
-  await expect(page.getByRole("link", { name: "song: Nefertiti" })).toBeVisible()
+  await expect(
+    page.getByRole("link", { name: "Albums with the track “Nefertiti”" })
+  ).toBeVisible()
+
+  const { origin } = new URL(page.url())
+  await expect(page.getByText(`${origin}/search?credit=Tony+Williams`, { exact: true })).toBeVisible()
+
+  await page.getByRole("link", { name: "Albums crediting Tony Williams" }).click()
+  await expect(page).toHaveURL("/search?credit=Tony+Williams")
+  await expect(page.getByText("Miles Davis - Nefertiti")).toBeVisible()
 })
 
 test("searches mocked Discogs results and opens album details", async ({ page }) => {

@@ -1,238 +1,194 @@
 import { Elysia, t } from "elysia"
 import { CloudflareAdapter } from "elysia/adapter/cloudflare-worker"
+import { mapValues } from "es-toolkit"
 
 import {
-  discogsPlugin,
-  type DiscogsCacheEnv,
-  type DiscogsEnv,
-} from "./discogs"
-import { resolveRequestLocale } from "../i18n/locale"
-import { localizeHtmlResponse } from "./html"
+  API_ERROR_CODES,
+  API_ERRORS,
+  toApiErrorBody,
+  type ApiErrorStatus,
+} from "../utils/apiErrors"
+import type { LegacyField, SearchField } from "../utils/searchState"
 import {
-  ApiHttpError,
   getMasterVersionsApiData,
   getReleaseApiData,
   getSearchApiData,
   getSuggestionsApiData,
+  type MasterVersionsApiData,
+  type ReleaseApiData,
+  type SearchApiData,
+  type SuggestionApiData,
 } from "./data"
+import { discogsPlugin, type DiscogsCacheEnv, type DiscogsEnv } from "./discogs"
+import { isUnexpectedError, toApiErrorCode } from "./errors"
+import { API_HEADERS } from "./securityHeaders"
 
-export type ServerEnv = DiscogsEnv & DiscogsCacheEnv & {
-  ASSETS?: {
-    fetch(request: Request): Promise<Response> | Response
+export type ServerEnv = DiscogsEnv &
+  DiscogsCacheEnv & {
+    API_RATE_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> }
   }
-}
 
-type ServerAppOptions = {
-  env?: ServerEnv
-}
+const RATE_LIMIT_PERIOD_SECONDS = 60
+/** Long enough for any real query, short enough to keep cache keys small. */
+const MAX_TEXT_LENGTH = 200
 
-const errorResponse = t.Object({
+const text = t.Optional(t.String({ maxLength: MAX_TEXT_LENGTH }))
+const matching = (pattern: string) => t.Optional(t.String({ pattern, maxLength: 10 }))
+const kind = matching("^(|master|release)$")
+const page = matching("^(|[1-9][0-9]{0,3})$")
+const id = t.Object({ id: t.String({ pattern: "^[1-9][0-9]{0,9}$" }) })
+
+const searchFields = {
+  credit: text,
+  person: text,
+  song: text,
+  q: text,
+  artist: text,
+  genre: text,
+  role: text,
+  year: matching("^(|[0-9]{4})$"),
+  decade: matching("^(|[0-9]{4}s?)$"),
+  country: text,
+  format: text,
+  sort: matching("^(|relevance|year_desc|year_asc)$"),
+} satisfies Record<SearchField | LegacyField, unknown>
+
+const searchQuery = t.Object({ ...searchFields, page, kind, track: text })
+/** The album page only carries the search along, so odd values are harmless. */
+const albumQuery = t.Object({
+  ...mapValues(searchFields, () => text),
+  page: text,
+  track: text,
+  kind,
+})
+
+/**
+ * Types a response for the Eden client without checking it again at runtime:
+ * Discogs payloads were already validated and trimmed when they were fetched.
+ */
+const typed = <T>() => t.Unsafe<T>(t.Any())
+
+const errorBody = t.Object({
   error: t.String(),
-  code: t.Optional(t.String()),
+  code: t.UnionEnum(API_ERROR_CODES),
 })
+const errorResponses = {
+  404: errorBody,
+  422: errorBody,
+  429: errorBody,
+  500: errorBody,
+  502: errorBody,
+} satisfies Record<ApiErrorStatus, typeof errorBody>
 
-const paginationResponse = t.Object({
-  page: t.Number(),
-  totalPages: t.Number(),
-  totalItems: t.Number(),
-  reachedPageLimit: t.Boolean(),
+/** Repeat visits within this time are answered by the browser cache. */
+const cacheFor = (seconds: number) => ({
+  "Cache-Control": `public, max-age=${seconds}`,
 })
+const NO_STORE = { "Cache-Control": "no-store" }
+const SEARCH_CACHE = cacheFor(5 * 60)
+const ALBUM_CACHE = cacheFor(30 * 60)
 
-const searchResponse = t.Object({
-  results: t.Array(t.Any()),
-  pagination: paginationResponse,
-  errorMessage: t.Optional(t.String()),
-  errorCode: t.Optional(t.String()),
-})
-
-const suggestionsResponse = t.Object({
-  suggestions: t.Array(t.Any()),
-})
-
-const releaseResponse = t.Object({
-  master: t.Any(),
-  release: t.Any(),
-  selectedTrackPosition: t.Nullable(t.String()),
-  searchQuery: t.String(),
-  roleFilter: t.String(),
-  backQuery: t.String(),
-  detailId: t.String(),
-  detailKind: t.String({ pattern: "^(master|release)$" }),
-})
-
-const masterVersionsResponse = t.Object({
-  masterId: t.String(),
-  versions: t.Array(t.Any()),
-  pagination: t.Object({
-    page: t.Number(),
-    totalPages: t.Number(),
-    totalItems: t.Number(),
-  }),
-})
-
-const searchQuery = t.Object({
-  credit: t.Optional(t.String()),
-  person: t.Optional(t.String()),
-  song: t.Optional(t.String()),
-  q: t.Optional(t.String()),
-  artist: t.Optional(t.String()),
-  kind: t.Optional(t.String({ pattern: "^$|^(master|release)$" })),
-  track: t.Optional(t.String()),
-  genre: t.Optional(t.String()),
-  role: t.Optional(t.String()),
-  year: t.Optional(t.String({ pattern: "^$|^\\d{4}$" })),
-  decade: t.Optional(t.String({ pattern: "^$|^\\d{4}s?$" })),
-  country: t.Optional(t.String()),
-  format: t.Optional(t.String()),
-  sort: t.Optional(
-    t.String({ pattern: "^$|^(relevance|year_desc|year_asc)$" })
-  ),
-  page: t.Optional(t.String({ pattern: "^$|^[1-9][0-9]*$" })),
-})
-
-const suggestionsQuery = t.Object({
-  song: t.Optional(t.String()),
-  q: t.Optional(t.String()),
-  credit: t.Optional(t.String()),
-  person: t.Optional(t.String()),
-  genre: t.Optional(t.String()),
-})
-
-const releaseQuery = t.Object({
-  kind: t.Optional(t.String({ pattern: "^$|^(master|release)$" })),
-  track: t.Optional(t.String()),
-  song: t.Optional(t.String()),
-  q: t.Optional(t.String()),
-  role: t.Optional(t.String()),
-  credit: t.Optional(t.String()),
-  genre: t.Optional(t.String()),
-  year: t.Optional(t.String()),
-  decade: t.Optional(t.String()),
-  country: t.Optional(t.String()),
-  format: t.Optional(t.String()),
-  sort: t.Optional(t.String()),
-  page: t.Optional(t.String()),
-})
-
-export function createServerApp({ env = {} }: ServerAppOptions = {}) {
+export function createServerApp(env: ServerEnv = {}) {
   return new Elysia({
     aot: false,
     adapter: CloudflareAdapter,
     normalize: "typebox",
   })
     .use(discogsPlugin(env))
-    .onError(({ code, error, status }) => {
-      if (error instanceof ApiHttpError) {
-        return status(error.status, { error: error.message, code: error.code })
-      }
-      if (code === "VALIDATION") {
-        return status(422, {
-          error: "Invalid request parameters.",
-          code: "bad_request",
-        })
-      }
+    .onRequest(async ({ request, set, status }) => {
+      Object.assign(set.headers, API_HEADERS, NO_STORE)
 
-      console.error("Unhandled API error:", error)
-      return status(500, { error: "Internal server error.", code: "internal" })
+      if (await isRateLimited(env, request)) {
+        set.headers["Retry-After"] = String(RATE_LIMIT_PERIOD_SECONDS)
+        return status(429, toApiErrorBody("too_many_requests"))
+      }
+    })
+    .onError(({ code, error, set, status }) => {
+      Object.assign(set.headers, API_HEADERS, NO_STORE)
+      const errorCode =
+        code === "VALIDATION"
+          ? "bad_request"
+          : code === "NOT_FOUND"
+            ? "not_found"
+            : toApiErrorCode(error)
+
+      if (code !== "VALIDATION" && code !== "NOT_FOUND" && isUnexpectedError(errorCode)) {
+        console.error(`API error (${errorCode}):`, error)
+      }
+      return status(API_ERRORS[errorCode].status, toApiErrorBody(errorCode))
     })
     .get(
       "/api/search",
-      ({ query, discogs }) =>
-        getSearchApiData(toSearchParams(query), discogs),
+      async ({ query, discogs, set }) => {
+        const data = await getSearchApiData(toSearchParams(query), discogs)
+        // A partial result must not outlive the rate limit that caused it.
+        if (!data.errorCode) Object.assign(set.headers, SEARCH_CACHE)
+        return data
+      },
       {
         query: searchQuery,
-        response: {
-          200: searchResponse,
-          422: errorResponse,
-          500: errorResponse,
-        },
+        response: { 200: typed<SearchApiData>(), ...errorResponses },
       }
     )
     .get(
       "/api/suggestions",
-      ({ query, discogs }) =>
-        getSuggestionsApiData(toSearchParams(query), discogs),
+      async ({ query, discogs, set }) => {
+        const data = await getSuggestionsApiData(toSearchParams(query), discogs)
+        Object.assign(set.headers, SEARCH_CACHE)
+        return data
+      },
       {
-        query: suggestionsQuery,
-        response: {
-          200: suggestionsResponse,
-          422: errorResponse,
-          500: errorResponse,
-        },
+        query: t.Object(searchFields),
+        response: { 200: typed<SuggestionApiData>(), ...errorResponses },
       }
     )
     .get(
       "/api/releases/:id",
-      ({ params, query, discogs }) =>
-        getReleaseApiData({
-          id: params.id,
-          searchParams: toSearchParams(query),
-          discogs,
-        }),
+      async ({ params, query, discogs, set }) => {
+        const data = await getReleaseApiData(
+          Number(params.id),
+          toSearchParams(query),
+          discogs
+        )
+        Object.assign(set.headers, ALBUM_CACHE)
+        return data
+      },
       {
-        params: t.Object({
-          id: t.String({ pattern: "^[0-9]+$" }),
-        }),
-        query: releaseQuery,
-        response: {
-          200: releaseResponse,
-          400: errorResponse,
-          404: errorResponse,
-          422: errorResponse,
-          429: errorResponse,
-          500: errorResponse,
-          502: errorResponse,
-        },
+        params: id,
+        query: albumQuery,
+        response: { 200: typed<ReleaseApiData>(), ...errorResponses },
       }
     )
     .get(
       "/api/masters/:id/versions",
-      ({ params, query, discogs }) =>
-        getMasterVersionsApiData({
-          id: params.id,
-          page: query.page ? Number(query.page) : 1,
-          discogs,
-        }),
+      async ({ params, query, discogs, set }) => {
+        const data = await getMasterVersionsApiData(
+          Number(params.id),
+          Number(query.page || 1),
+          discogs
+        )
+        Object.assign(set.headers, ALBUM_CACHE)
+        return data
+      },
       {
-        params: t.Object({
-          id: t.String({ pattern: "^[0-9]+$" }),
-        }),
-        query: t.Object({
-          page: t.Optional(t.String({ pattern: "^$|^[1-9][0-9]{0,3}$" })),
-        }),
-        response: {
-          200: masterVersionsResponse,
-          404: errorResponse,
-          422: errorResponse,
-          429: errorResponse,
-          500: errorResponse,
-          502: errorResponse,
-        },
+        params: id,
+        query: t.Object({ page }),
+        response: { 200: typed<MasterVersionsApiData>(), ...errorResponses },
       }
     )
-    .all("*", async ({ request }) => {
-      const response = env.ASSETS
-        ? await env.ASSETS.fetch(request)
-        : new Response("Not found", { status: 404 })
-
-      return request.method === "GET"
-        ? localizeHtmlResponse(response, resolveRequestLocale(request))
-        : response
-    })
 }
 
-export const app = createServerApp()
+export type App = ReturnType<typeof createServerApp>
 
-export type App = typeof app
-
-function toSearchParams(query: Record<string, unknown>) {
-  const searchParams = new URLSearchParams()
-
-  for (const [key, value] of Object.entries(query)) {
-    if (typeof value === "string") {
-      searchParams.set(key, value)
-    }
-  }
-
-  return searchParams
+async function isRateLimited({ API_RATE_LIMITER: limiter }: ServerEnv, request: Request) {
+  const key = request.headers.get("CF-Connecting-IP")
+  if (!limiter || !key) return false
+  return !(await limiter.limit({ key })).success
 }
+
+const toSearchParams = (query: Readonly<Record<string, string | undefined>>) =>
+  new URLSearchParams(
+    Object.entries(query).flatMap(([key, value]) =>
+      value === undefined ? [] : [[key, value]]
+    )
+  )

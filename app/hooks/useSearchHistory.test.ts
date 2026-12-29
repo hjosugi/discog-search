@@ -1,15 +1,14 @@
 import { describe, expect, it } from "vitest"
 
 import { createTranslator } from "../i18n/locale"
+import { buildSearchHref, type SearchCriteria } from "../utils/searchState"
 import {
   addSearchHistoryEntry,
-  buildSearchHistoryHref,
   buildSearchHistorySummary,
   type SearchHistoryEntry,
-  type SearchHistoryInput,
 } from "./useSearchHistory"
 
-const baseSearch: SearchHistoryInput = {
+const baseSearch: SearchCriteria = {
   credit: "Tony Williams",
   song: "Nefertiti",
   genre: "Jazz",
@@ -48,12 +47,12 @@ describe("search history helpers", () => {
     })
 
     expect(entries).toHaveLength(10)
-    expect(entries[0].credit).toBe("Artist 11")
-    expect(entries[9].credit).toBe("Artist 2")
+    expect(entries[0]?.credit).toBe("Artist 11")
+    expect(entries[9]?.credit).toBe("Artist 2")
   })
 
   it("builds a rerunnable URL without page state", () => {
-    expect(buildSearchHistoryHref(baseSearch)).toBe(
+    expect(buildSearchHref(baseSearch)).toBe(
       "/search?credit=Tony+Williams&song=Nefertiti&genre=Jazz&role=drums&decade=1960&country=US&format=LP&sort=year_desc"
     )
   })

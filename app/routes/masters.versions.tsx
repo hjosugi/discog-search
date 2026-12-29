@@ -1,38 +1,23 @@
+import type { Route } from "./+types/masters.versions"
 import type { MasterVersionsApiData } from "../server/data"
-import {
-  api,
-  getApiErrorCode,
-  getApiErrorMessage,
-} from "../utils/apiClient"
+import { api } from "../utils/apiClient"
+import { getApiErrorCode, type ApiErrorCode } from "../utils/apiErrors"
 
 export type MasterVersionsLoaderData =
   | ({ ok: true } & MasterVersionsApiData)
-  | { ok: false; masterId: string; errorMessage: string; errorCode?: string }
+  | { ok: false; errorCode: ApiErrorCode | undefined }
 
 /** Data-only route used by the detail page's "Other versions" panel. */
 export async function clientLoader({
   params,
   request,
-}: {
-  params: { masterId: string }
-  request: Request
-}): Promise<MasterVersionsLoaderData> {
-  const page = new URL(request.url).searchParams.get("page") || "1"
-  const response = await api.api
+}: Route.ClientLoaderArgs): Promise<MasterVersionsLoaderData> {
+  const page = new URL(request.url).searchParams.get("page") ?? "1"
+  const { data, error } = await api.api
     .masters({ id: params.masterId })
     .versions.get({ query: { page } })
 
-  if (response.error || !response.data) {
-    return {
-      ok: false,
-      masterId: params.masterId,
-      errorMessage: getApiErrorMessage(
-        response.error,
-        "Could not load other versions."
-      ),
-      errorCode: getApiErrorCode(response.error),
-    }
-  }
-
-  return { ok: true, ...(response.data as unknown as MasterVersionsApiData) }
+  return data
+    ? { ok: true, ...data }
+    : { ok: false, errorCode: getApiErrorCode(error.value) }
 }

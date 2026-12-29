@@ -1,21 +1,12 @@
-import { createServerApp, type ServerEnv } from "../app/server/app"
+import { memoize } from "es-toolkit"
 
-const apps = new WeakMap<object, ReturnType<typeof createServerApp>>()
+import { createServerApp } from "../app/server/app"
 
-function getApp(env: ServerEnv) {
-  const key = env as object
-  let app = apps.get(key)
+// One app per isolate: `env` is the same object for every request in it.
+const getApp = memoize(createServerApp)
 
-  if (!app) {
-    app = createServerApp({ env })
-    apps.set(key, app)
-  }
-
-  return app
-}
-
+// Only `/api/*` gets here. Cloudflare serves files and pages itself; see
+// `assets` in wrangler.jsonc.
 export default {
-  fetch(request, env) {
-    return getApp(env as ServerEnv).handle(request)
-  },
+  fetch: (request, env) => getApp(env).handle(request),
 } satisfies ExportedHandler<Env>

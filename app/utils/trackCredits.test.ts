@@ -15,13 +15,13 @@ import {
   type Credit,
 } from "./trackCredits"
 
-const tracks: TrackItem[] = [
+const tracks = [
   { position: "A1", type_: "track", title: "Nefertiti" },
   { position: "A2", type_: "track", title: "Fall" },
   { position: "B1", type_: "track", title: "Pinocchio" },
   { position: "B2", type_: "track", title: "Riot" },
   { position: "B3", type_: "track", title: "Madness" },
-]
+] satisfies [TrackItem, ...TrackItem[]]
 
 describe("findBestTrackMatch", () => {
   it("matches normalized track titles with parenthetical take details removed", () => {
@@ -157,7 +157,7 @@ describe("getPersonAlbumCredits", () => {
       [
         ...albumTracks.slice(0, 5),
         {
-          ...albumTracks[5],
+          ...tracks[4],
           extraartists: [{ name: "Tony Williams (2)", role: "Percussion" }],
         },
       ],
@@ -185,7 +185,7 @@ describe("getPersonAlbumCredits", () => {
     ])
 
     expect(credits?.tracks).toHaveLength(5)
-    expect(credits?.tracks[0].roles).toEqual(["Saxophone"])
+    expect(credits?.tracks[0]?.roles).toEqual(["Saxophone"])
     expect(credits?.albumRoles).toEqual(["Producer"])
   })
 

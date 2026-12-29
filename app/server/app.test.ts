@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 
-import { createServerApp } from "./app"
+import { createServerApp, type ServerEnv } from "./app"
 
 const env = {
   DISCOGS_API_BASE_URL: "https://discogs.test",
@@ -14,7 +14,7 @@ describe("Elysia API", () => {
 
   it("validates search query params", async () => {
     stubDiscogsFetch()
-    const app = createServerApp({ env })
+    const app = createServerApp(env)
 
     const response = await app.handle(
       new Request("https://app.test/api/search?page=not-a-number")
@@ -29,7 +29,7 @@ describe("Elysia API", () => {
 
   it("serves ranked search results from Discogs", async () => {
     const fetchMock = stubDiscogsFetch()
-    const app = createServerApp({ env })
+    const app = createServerApp(env)
 
     const response = await app.handle(
       new Request("https://app.test/api/search?credit=Tony%20Williams")
@@ -59,7 +59,7 @@ describe("Elysia API", () => {
 
   it("serves track suggestions", async () => {
     stubDiscogsFetch()
-    const app = createServerApp({ env })
+    const app = createServerApp(env)
 
     const response = await app.handle(
       new Request("https://app.test/api/suggestions?song=Nef")
@@ -74,7 +74,7 @@ describe("Elysia API", () => {
 
   it("resolves master detail data through its main release", async () => {
     stubDiscogsFetch()
-    const app = createServerApp({ env })
+    const app = createServerApp(env)
 
     const response = await app.handle(
       new Request("https://app.test/api/releases/42?song=Nefertiti")
@@ -93,7 +93,7 @@ describe("Elysia API", () => {
 
   it("returns a coded 502 when Discogs sends an unexpected payload", async () => {
     stubDiscogsFetch()
-    const app = createServerApp({ env })
+    const app = createServerApp(env)
 
     const response = await app.handle(
       new Request("https://app.test/api/releases/666?kind=release")
@@ -108,7 +108,7 @@ describe("Elysia API", () => {
 
   it("serves master versions sorted by release date", async () => {
     const fetchMock = stubDiscogsFetch()
-    const app = createServerApp({ env })
+    const app = createServerApp(env)
 
     const response = await app.handle(
       new Request("https://app.test/api/masters/42/versions?page=2")
@@ -132,7 +132,7 @@ describe("Elysia API", () => {
 
   it("returns a coded 404 for missing Discogs items", async () => {
     stubDiscogsFetch()
-    const app = createServerApp({ env })
+    const app = createServerApp(env)
 
     const response = await app.handle(
       new Request("https://app.test/api/releases/404?kind=release")
@@ -142,6 +142,98 @@ describe("Elysia API", () => {
     await expect(response.json()).resolves.toMatchObject({
       code: "discogs_not_found",
     })
+  })
+})
+
+describe("API protection", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  const get = (path: string, extraEnv: ServerEnv = {}, headers: HeadersInit = {}) =>
+    createServerApp({ ...env, ...extraEnv }).handle(
+      new Request(`https://app.test${path}`, { headers })
+    )
+
+  it("sends security headers with successes and errors", async () => {
+    stubDiscogsFetch()
+
+    for (const path of ["/api/search?credit=Tony", "/api/search?page=0", "/api/none"]) {
+      const { headers } = await get(path)
+      expect(headers.get("Content-Security-Policy"), path).toBe(
+        "default-src 'none'; frame-ancestors 'none'"
+      )
+      expect(headers.get("X-Content-Type-Options"), path).toBe("nosniff")
+      expect(headers.get("Cross-Origin-Resource-Policy"), path).toBe("same-origin")
+    }
+  })
+
+  it("lets browsers cache successes but never errors", async () => {
+    stubDiscogsFetch()
+    const cacheControl = async (path: string) =>
+      (await get(path)).headers.get("Cache-Control")
+
+    expect(await cacheControl("/api/search?credit=Tony")).toBe("public, max-age=300")
+    expect(await cacheControl("/api/releases/42")).toBe("public, max-age=1800")
+    expect(await cacheControl("/api/releases/404?kind=release")).toBe("no-store")
+    expect(await cacheControl("/api/search?page=0")).toBe("no-store")
+  })
+
+  it("rejects a client over the rate limit before calling Discogs", async () => {
+    const fetchMock = stubDiscogsFetch()
+    const limit = vi.fn(async () => ({ success: false }))
+
+    const response = await get(
+      "/api/search?credit=Tony",
+      { API_RATE_LIMITER: { limit } },
+      { "CF-Connecting-IP": "192.0.2.1" }
+    )
+
+    expect(response.status).toBe(429)
+    expect(response.headers.get("Retry-After")).toBe("60")
+    expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff")
+    await expect(response.json()).resolves.toMatchObject({ code: "too_many_requests" })
+    expect(limit).toHaveBeenCalledWith({ key: "192.0.2.1" })
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it("rejects overlong text and ids that are not plain numbers", async () => {
+    const fetchMock = stubDiscogsFetch()
+
+    for (const path of [
+      `/api/search?credit=${"x".repeat(201)}`,
+      `/api/suggestions?song=${"x".repeat(201)}`,
+      "/api/releases/1%2F..%2F..%2Foauth%2Fidentity",
+      "/api/releases/0",
+      "/api/masters/12345678901/versions",
+    ]) {
+      expect((await get(path)).status, path).toBe(422)
+    }
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it("keeps upstream error details out of responses", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {})
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("secret upstream detail", { status: 401 }))
+    )
+
+    const response = await get("/api/search?credit=Upstream%20Failure")
+
+    expect(response.status).toBe(502)
+    await expect(response.json()).resolves.toEqual({
+      code: "discogs_auth",
+      error: "Discogs rejected the server's credentials.",
+    })
+    expect(logged).toHaveBeenCalled()
+  })
+
+  it("answers unknown API paths with JSON", async () => {
+    const response = await get("/api/none")
+    expect(response.status).toBe(404)
+    await expect(response.json()).resolves.toMatchObject({ code: "not_found" })
   })
 })
 

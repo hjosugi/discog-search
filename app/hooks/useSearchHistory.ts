@@ -1,21 +1,21 @@
 import { useCallback, useEffect, useState } from "react"
 
+import { compact } from "es-toolkit"
+
 import { createTranslator, type Translate } from "../i18n/locale"
-import type { SearchSortOption } from "../utils/searchRanking"
+import { isRecord } from "../utils/object"
+import {
+  buildSearchHref,
+  getSearchState,
+  hasSearchCriteria,
+  normalizeCriteria,
+  SEARCH_FIELDS,
+  toCriteria,
+  type SearchCriteria,
+} from "../utils/searchState"
 
-export type SearchHistoryInput = {
-  credit: string
-  song: string
-  genre: string
-  role: string
-  year: string
-  decade: string
-  country: string
-  format: string
-  sort: SearchSortOption
-}
-
-export type SearchHistoryEntry = SearchHistoryInput & {
+export type SearchHistoryEntry = SearchCriteria & {
+  /** The search's URL, which is equal for equal searches. */
   id: string
   createdAt: number
 }
@@ -23,7 +23,7 @@ export type SearchHistoryEntry = SearchHistoryInput & {
 const STORAGE_KEY = "discog-search:recent-searches"
 const MAX_HISTORY_ITEMS = 10
 
-export function useSearchHistory(activeSearch: SearchHistoryInput | null) {
+export function useSearchHistory(activeSearch: SearchCriteria) {
   const [entries, setEntries] = useState<SearchHistoryEntry[]>([])
   const [isHydrated, setIsHydrated] = useState(false)
 
@@ -33,9 +33,7 @@ export function useSearchHistory(activeSearch: SearchHistoryInput | null) {
   }, [])
 
   useEffect(() => {
-    if (!isHydrated || !activeSearch || !hasSearchCriteria(activeSearch)) {
-      return
-    }
+    if (!isHydrated || !hasSearchCriteria(activeSearch)) return
 
     setEntries((currentEntries) => {
       const nextEntries = addSearchHistoryEntry(currentEntries, activeSearch)
@@ -66,57 +64,44 @@ export function useSearchHistory(activeSearch: SearchHistoryInput | null) {
 
 export function addSearchHistoryEntry(
   entries: SearchHistoryEntry[],
-  input: SearchHistoryInput,
+  input: SearchCriteria,
   createdAt = Date.now()
-) {
-  const normalizedInput = normalizeSearchHistoryInput(input)
-  if (!hasSearchCriteria(normalizedInput)) return entries
+): SearchHistoryEntry[] {
+  if (!hasSearchCriteria(input)) return entries
 
-  const id = buildSearchHistoryKey(normalizedInput)
-  const nextEntry = { ...normalizedInput, id, createdAt }
-
-  return [
-    nextEntry,
-    ...entries.filter((entry) => entry.id !== id),
-  ].slice(0, MAX_HISTORY_ITEMS)
-}
-
-export function buildSearchHistoryHref(input: SearchHistoryInput) {
-  const queryString = buildSearchHistoryKey(input)
-  return queryString ? `/search?${queryString}` : "/search"
+  const added = toEntry(input, createdAt)
+  return [added, ...entries.filter((entry) => entry.id !== added.id)].slice(
+    0,
+    MAX_HISTORY_ITEMS
+  )
 }
 
 export function buildSearchHistorySummary(
-  input: SearchHistoryInput,
+  { credit, song, genre, role, year, decade, country, format }: SearchCriteria,
   t: Translate = createTranslator("en")
 ) {
-  const parts = [
-    input.credit ? t("history.credit", { value: input.credit }) : "",
-    input.song ? t("history.song", { value: input.song }) : "",
-    input.genre ? t("history.genre", { value: input.genre }) : "",
-    input.role ? t("history.role", { value: input.role }) : "",
-    input.year ? input.year : "",
-    !input.year && input.decade ? t("history.decade", { decade: input.decade }) : "",
-    input.country ? input.country : "",
-    input.format ? input.format : "",
-  ].filter(Boolean)
-
-  return parts.length > 0 ? parts.join(" / ") : t("history.fallback")
+  return (
+    [
+      credit && t("history.credit", { value: credit }),
+      song && t("history.song", { value: song }),
+      genre && t("history.genre", { value: genre }),
+      role && t("history.role", { value: role }),
+      year || (decade && t("history.decade", { decade })),
+      country,
+      format,
+    ]
+      .filter(Boolean)
+      .join(" / ") || t("history.fallback")
+  )
 }
 
-function readSearchHistory() {
+function readSearchHistory(): SearchHistoryEntry[] {
   if (typeof window === "undefined") return []
 
   try {
     const value = window.localStorage.getItem(STORAGE_KEY)
     if (!value) return []
-    const parsed = JSON.parse(value)
-    if (!Array.isArray(parsed)) return []
-
-    return parsed
-      .map(parseSearchHistoryEntry)
-      .filter((entry): entry is SearchHistoryEntry => Boolean(entry))
-      .slice(0, MAX_HISTORY_ITEMS)
+    return parseSearchHistory(JSON.parse(value))
   } catch {
     return []
   }
@@ -132,73 +117,35 @@ function writeSearchHistory(entries: SearchHistoryEntry[]) {
   }
 }
 
+/** Parses untrusted stored JSON, dropping malformed entries. */
+export const parseSearchHistory = (value: unknown): SearchHistoryEntry[] =>
+  Array.isArray(value)
+    ? compact(value.map(parseSearchHistoryEntry)).slice(0, MAX_HISTORY_ITEMS)
+    : []
+
 function parseSearchHistoryEntry(value: unknown) {
-  if (!value || typeof value !== "object") return null
+  if (!isRecord(value)) return null
 
-  const entry = value as Partial<SearchHistoryEntry>
-  const input = normalizeSearchHistoryInput({
-    credit: String(entry.credit || ""),
-    song: String(entry.song || ""),
-    genre: String(entry.genre || ""),
-    role: String(entry.role || ""),
-    year: String(entry.year || ""),
-    decade: String(entry.decade || ""),
-    country: String(entry.country || ""),
-    format: String(entry.format || ""),
-    sort: entry.sort === "year_asc" || entry.sort === "year_desc"
-      ? entry.sort
-      : "relevance",
-  })
-  const id = buildSearchHistoryKey(input)
+  // Stored entries use the URL's field names, so the URL parser validates them.
+  const criteria = toCriteria(
+    getSearchState(
+      new URLSearchParams(
+        SEARCH_FIELDS.map((field) => [field, toText(value[field])])
+      )
+    )
+  )
+  if (!hasSearchCriteria(criteria)) return null
 
-  if (!id || !hasSearchCriteria(input)) return null
-
-  return {
-    ...input,
-    id,
-    createdAt:
-      typeof entry.createdAt === "number" && Number.isFinite(entry.createdAt)
-        ? entry.createdAt
-        : Date.now(),
-  }
+  return toEntry(
+    criteria,
+    Number.isFinite(value.createdAt) ? Number(value.createdAt) : Date.now()
+  )
 }
 
-function buildSearchHistoryKey(input: SearchHistoryInput) {
-  const normalizedInput = normalizeSearchHistoryInput(input)
-  const params = new URLSearchParams()
+const toEntry = (criteria: SearchCriteria, createdAt: number): SearchHistoryEntry => ({
+  ...normalizeCriteria(criteria),
+  id: buildSearchHref(criteria),
+  createdAt,
+})
 
-  if (normalizedInput.credit) params.set("credit", normalizedInput.credit)
-  if (normalizedInput.song) params.set("song", normalizedInput.song)
-  if (normalizedInput.genre) params.set("genre", normalizedInput.genre)
-  if (normalizedInput.role) params.set("role", normalizedInput.role)
-  if (normalizedInput.year) {
-    params.set("year", normalizedInput.year)
-  } else if (normalizedInput.decade) {
-    params.set("decade", normalizedInput.decade)
-  }
-  if (normalizedInput.country) params.set("country", normalizedInput.country)
-  if (normalizedInput.format) params.set("format", normalizedInput.format)
-  if (normalizedInput.sort !== "relevance") {
-    params.set("sort", normalizedInput.sort)
-  }
-
-  return params.toString()
-}
-
-function normalizeSearchHistoryInput(input: SearchHistoryInput) {
-  return {
-    credit: input.credit.trim(),
-    song: input.song.trim(),
-    genre: input.genre.trim(),
-    role: input.role.trim(),
-    year: input.year.trim(),
-    decade: input.year.trim() ? "" : input.decade.trim(),
-    country: input.country.trim(),
-    format: input.format.trim(),
-    sort: input.sort,
-  }
-}
-
-function hasSearchCriteria(input: SearchHistoryInput) {
-  return Boolean(input.credit.trim() || input.song.trim() || input.genre.trim())
-}
+const toText = (value: unknown) => (typeof value === "string" ? value : "")

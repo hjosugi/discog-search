@@ -31,164 +31,106 @@ export type DiscogsAlbumSearchResult = {
    * contain the pages fetched before it. A rate limit on the first page is
    * thrown as `DiscogsRateLimitError` instead.
    */
-  rateLimited?: boolean
+  rateLimited: boolean
 }
 
 type DiscogsSearch = DiscogsApi["search"]
 type DiscogsSearchPage = Awaited<ReturnType<DiscogsSearch>>
+type SearchMode = "track" | "text"
 
-export async function searchDiscogsAlbums({
-  credit,
-  song,
-  genre,
-  year = "",
-  country = "",
-  format = "",
-  page = 1,
-}: DiscogsSearchFilters, search: DiscogsSearch): Promise<DiscogsAlbumSearchResult> {
-  const requestedPage = normalizeRequestedPage(page)
-  const primaryParams = buildSearchParams({
+/**
+ * Searches by track title first. Discogs track metadata is uneven, so a song
+ * without any match is searched again as free text.
+ */
+export async function searchDiscogsAlbums(
+  { page = 1, ...filters }: DiscogsSearchFilters,
+  search: DiscogsSearch
+): Promise<DiscogsAlbumSearchResult> {
+  const lastPage = clampPage(page)
+  const searchBy = (mode: SearchMode) =>
+    collectPages(buildSearchParams(filters, mode), lastPage, search)
+
+  const primary = await searchBy("track")
+  const needsFallback =
+    filters.song !== "" && primary.results.length === 0 && !primary.rateLimited
+
+  return needsFallback ? searchBy("text") : primary
+}
+
+const buildSearchParams = (
+  {
     credit,
     song,
     genre,
-    year,
-    country,
-    format,
-    type: credit || song ? "release" : "master",
-    useTrackSearch: Boolean(song),
-  })
-  const primary = await fetchSearchPages(
-    primaryParams,
-    requestedPage,
-    search
-  )
+    year = "",
+    country = "",
+    format = "",
+  }: Omit<DiscogsSearchFilters, "page">,
+  mode: SearchMode
+): SearchParam => ({
+  q: mode === "text" ? song || null : null,
+  credit: credit || null,
+  track: mode === "track" ? song || null : null,
+  genre: genre || null,
+  year: year || null,
+  country: country || null,
+  format: format || null,
+  type: credit || song ? "release" : "master",
+  per_page: SEARCH_RESULTS_PER_PAGE,
+  page: 1,
+})
 
-  if (primary.rateLimited || primary.results.length > 0 || !song) {
-    return primary
-  }
-
-  return fetchSearchPages(
-    buildSearchParams({
-      credit,
-      song,
-      genre,
-      year,
-      country,
-      format,
-      type: credit || song ? "release" : "master",
-      useTrackSearch: false,
-    }),
-    requestedPage,
-    search
-  )
-}
-
-function buildSearchParams({
-  credit,
-  song,
-  genre,
-  year,
-  country,
-  format,
-  type,
-  useTrackSearch,
-}: DiscogsSearchFilters & {
-  type: "master" | "release"
-  useTrackSearch: boolean
-}): SearchParam {
-  return {
-    q: song && !useTrackSearch ? song : null,
-    credit: credit || null,
-    track: song && useTrackSearch ? song : null,
-    genre: genre || null,
-    year: year || null,
-    country: country || null,
-    format: format || null,
-    type,
-    per_page: SEARCH_RESULTS_PER_PAGE,
-    page: 1,
-  }
-}
-
-async function fetchSearchPages(
+/** Loads pages 1 to `lastPage` in order, stopping early when Discogs runs out. */
+async function collectPages(
   params: SearchParam,
-  requestedPage: number,
-  search: DiscogsSearch
+  lastPage: number,
+  search: DiscogsSearch,
+  loaded?: DiscogsAlbumSearchResult
 ): Promise<DiscogsAlbumSearchResult> {
-  const targetPage = normalizeRequestedPage(requestedPage)
-  let allResults: SearchResult[] = []
-  let wasRateLimited = false
-  let pagination: DiscogsSearchPagination = {
-    page: 1,
-    totalPages: 1,
-    totalItems: 0,
-    perPage: params.per_page,
-    reachedPageLimit: false,
-  }
-  let nextPage = 1
-
-  while (nextPage <= targetPage) {
-    let searchResults: DiscogsSearchPage
-    try {
-      searchResults = await search({ ...params, page: nextPage })
-    } catch (error) {
+  const pageNumber = loaded ? loaded.pagination.page + 1 : 1
+  const response = await search({ ...params, page: pageNumber }).catch(
+    (error: unknown) => {
       // Keep the pages that already loaded when a later page is rate limited.
-      if (error instanceof DiscogsRateLimitError && nextPage > 1) {
-        wasRateLimited = true
-        break
-      }
+      if (loaded && error instanceof DiscogsRateLimitError) return null
       throw error
     }
-    allResults = allResults.concat(searchResults.results || [])
-    pagination = normalizePagination(
-      searchResults.pagination,
-      nextPage,
-      params.per_page,
-      allResults.length
-    )
+  )
+  if (loaded && !response) return { ...loaded, rateLimited: true }
 
-    if (
-      !searchResults.pagination ||
-      searchResults.pagination.page >= searchResults.pagination.pages ||
-      nextPage >= targetPage
-    ) {
-      break
-    }
+  const results = [...(loaded?.results ?? []), ...(response?.results ?? [])]
+  const pagination = toPagination(
+    response?.pagination,
+    pageNumber,
+    params.per_page,
+    results.length
+  )
+  const next = { results, pagination, rateLimited: false }
 
-    nextPage = searchResults.pagination.page + 1
-  }
-
-  return {
-    results: allResults,
-    pagination: {
-      ...pagination,
-      reachedPageLimit:
-        pagination.page >= MAX_SEARCH_PAGES &&
-        pagination.page < pagination.totalPages,
-    },
-    rateLimited: wasRateLimited,
-  }
+  return pagination.page < Math.min(pagination.totalPages, lastPage)
+    ? collectPages(params, lastPage, search, next)
+    : next
 }
 
-function normalizeRequestedPage(page: number) {
-  if (!Number.isFinite(page)) return 1
-  return Math.min(Math.max(Math.floor(page), 1), MAX_SEARCH_PAGES)
-}
+const clampPage = (page: number) =>
+  Number.isFinite(page) ? Math.min(Math.max(Math.floor(page), 1), MAX_SEARCH_PAGES) : 1
 
-function normalizePagination(
+function toPagination(
   pagination: DiscogsSearchPage["pagination"],
-  fallbackPage: number,
-  fallbackPerPage: number,
-  fallbackItems: number
+  requestedPage: number,
+  requestedPerPage: number,
+  loadedItems: number
 ): DiscogsSearchPagination {
-  const page = pagination?.page || fallbackPage
+  // Trust the requested number over the reported one: a repeated page number
+  // in a response must not make `collectPages` ask for the same page forever.
+  const page = requestedPage
+  // Discogs reports 0 pages for an empty result.
   const totalPages = pagination?.pages || page
 
   return {
     page,
     totalPages,
-    totalItems: pagination?.items ?? fallbackItems,
-    perPage: pagination?.per_page ?? fallbackPerPage,
-    reachedPageLimit: false,
+    totalItems: pagination?.items ?? loadedItems,
+    perPage: pagination?.per_page ?? requestedPerPage,
+    reachedPageLimit: page >= MAX_SEARCH_PAGES && page < totalPages,
   }
 }

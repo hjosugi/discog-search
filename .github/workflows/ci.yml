@@ -5,6 +5,9 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -12,21 +15,44 @@ concurrency:
 jobs:
   quality:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      # Actions are pinned to commits: a tag can be moved to malicious code.
+      # Dependabot updates the hash and the version comment together.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.5
 
       - run: bun install --frozen-lockfile
 
-      - run: bun run lint
-
+      # Generates the route and Worker types that lint reads, so it runs first.
       - run: bun run typecheck
+
+      - run: bun run lint
 
       - run: bun run test
 
       - run: bun run build
+
+  # Uses a mock Discogs API, so it needs no secrets.
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+
+      - run: bun install --frozen-lockfile
+
+      - run: bun x playwright install --with-deps chromium
+
+      - run: bun run test:e2e

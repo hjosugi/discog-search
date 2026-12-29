@@ -31,11 +31,11 @@ export function AlbumHeader({
 }: {
   title: string
   artistName: string
-  year?: number
-  coverImage?: string
-  discogsUri?: string
+  year?: number | undefined
+  coverImage?: string | undefined
+  discogsUri?: string | undefined
   playQuery: string
-  selectedTrack?: TrackItem
+  selectedTrack?: TrackItem | undefined
   performerSummary: string
   /** Controls shown next to the album title, such as the favorite toggle. */
   actions?: ReactNode

@@ -15,7 +15,7 @@ import {
   useId,
   useRef,
   useState,
-  type FormEvent,
+  type SubmitEvent,
 } from "react"
 import { Form, useSubmit } from "react-router"
 
@@ -23,53 +23,28 @@ import { AppIcon } from "../AppIcon"
 import { HiddenLabel } from "./HiddenLabel"
 import { SongCombobox } from "./SongCombobox"
 import { useI18n } from "~/i18n/I18nProvider"
-import type { MessageKey } from "~/i18n/messages"
-import type { SearchSortOption } from "~/utils/searchRanking"
+import type { PlainMessageKey } from "~/i18n/messages"
+import type { SearchResult } from "~/types"
+import { withQuery } from "~/utils/href"
 import {
   buildSearchParams,
   DECADE_OPTIONS,
-  getSortOption,
+  hasSearchCriteria,
+  SEARCH_SORT_OPTIONS,
+  toCriteria,
+  toSortOption,
+  type SearchCriteria,
+  type SearchSortOption,
   type SearchState,
 } from "~/utils/searchState"
 
 const FORMAT_OPTIONS = ["LP", "CD", "Album", "Single", '12"', '7"', "Cassette"]
 
-const SORT_OPTIONS: Array<{ value: SearchSortOption; label: MessageKey }> = [
-  { value: "relevance", label: "search.sort.relevance" },
-  { value: "year_desc", label: "search.sort.yearDesc" },
-  { value: "year_asc", label: "search.sort.yearAsc" },
-]
-
-export type SearchFormValues = Omit<SearchState, "page">
-
-function toFormValues(state: SearchState): SearchFormValues {
-  return {
-    credit: state.credit,
-    song: state.song,
-    genre: state.genre,
-    role: state.role,
-    year: state.year,
-    decade: state.decade,
-    country: state.country,
-    format: state.format,
-    sort: state.sort,
-  }
-}
-
-function trimValues(values: SearchFormValues): SearchState {
-  return {
-    credit: values.credit.trim(),
-    song: values.song.trim(),
-    genre: values.genre.trim(),
-    role: values.role.trim(),
-    year: values.year.trim(),
-    decade: values.year.trim() ? "" : values.decade.trim(),
-    country: values.country.trim(),
-    format: values.format.trim(),
-    sort: values.sort,
-    page: 1,
-  }
-}
+const SORT_LABELS = {
+  relevance: "search.sort.relevance",
+  year_desc: "search.sort.yearDesc",
+  year_asc: "search.sort.yearAsc",
+} as const satisfies Record<SearchSortOption, PlainMessageKey>
 
 /**
  * The search form. Inputs are controlled so the form mirrors the URL after
@@ -89,13 +64,13 @@ export function SearchForm({
   const idPrefix = useId()
   const creditInputRef = useRef<HTMLInputElement>(null)
   const submittedKey = buildSearchParams(submittedState).toString()
-  const [values, setValues] = useState(() => toFormValues(submittedState))
+  const [values, setValues] = useState(() => toCriteria(submittedState))
   const [showMoreFilters, setShowMoreFilters] = useState(false)
   const submittedStateRef = useRef(submittedState)
   submittedStateRef.current = submittedState
 
   useEffect(() => {
-    setValues(toFormValues(submittedStateRef.current))
+    setValues(toCriteria(submittedStateRef.current))
   }, [submittedKey])
 
   useEffect(() => {
@@ -113,14 +88,12 @@ export function SearchForm({
     return () => document.removeEventListener("keydown", handleKeyDown)
   }, [])
 
-  const setValue = <Key extends keyof SearchFormValues>(
-    key: Key,
-    value: SearchFormValues[Key]
+  const setValue = <Field extends keyof SearchCriteria>(
+    key: Field,
+    value: SearchCriteria[Field]
   ) => setValues((current) => ({ ...current, [key]: value }))
 
-  const isSearchDisabled =
-    (!values.credit.trim() && !values.song.trim() && !values.genre.trim()) ||
-    isSearchPending
+  const isSearchDisabled = !hasSearchCriteria(values) || isSearchPending
   const fieldId = (name: string) => `${idPrefix}-${name}`
   const activeMoreFilters = [
     values.genre,
@@ -138,21 +111,21 @@ export function SearchForm({
     md: "block",
   }
 
-  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault()
-    submit(buildSearchParams(trimValues(values)), {
+    void submit(buildSearchParams(values), {
       action: "/search",
       method: "get",
     })
   }
 
-  const buildSuggestionHref = (suggestion: { id: number; title: string; type?: string }) => {
+  const buildSuggestionHref = (suggestion: SearchResult) => {
     const params = buildSearchParams({
-      ...trimValues(values),
+      ...values,
       song: values.song.trim() || suggestion.title,
     })
     if (suggestion.type === "release") params.set("kind", "release")
-    return `/search/${suggestion.id}?${params.toString()}`
+    return withQuery(`/search/${suggestion.id}`, params)
   }
 
   return (
@@ -367,13 +340,13 @@ export function SearchForm({
             <Select
               id={fieldId("sort")}
               value={values.sort}
-              onChange={(event) => setValue("sort", getSortOption(event.target.value))}
+              onChange={(event) => setValue("sort", toSortOption(event.target.value))}
               h={{ base: "44px", md: 10 }}
               bg="bg.surface"
             >
-              {SORT_OPTIONS.map((option) => (
-                <option key={option.value} value={option.value}>
-                  {t(option.label)}
+              {SEARCH_SORT_OPTIONS.map((option) => (
+                <option key={option} value={option}>
+                  {t(SORT_LABELS[option])}
                 </option>
               ))}
             </Select>

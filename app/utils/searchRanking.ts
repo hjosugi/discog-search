@@ -1,161 +1,139 @@
+import { orderBy, sumBy, uniqBy } from "es-toolkit"
+import { filter, flow } from "es-toolkit/fp"
+
 import type { SearchResult } from "../types"
+import type { PrimaryField, SearchCriteria, SearchSortOption } from "./searchState"
 import { normalizeForRanking } from "./text"
 
-export type SearchSortOption = "relevance" | "year_desc" | "year_asc"
+type RankingQuery = {
+  song: string
+  songTokens: string[]
+  creditTokens: string[]
+  genreTokens: string[]
+}
+
+type Candidate = {
+  result: SearchResult
+  title: string
+  /** Everything searchable about the release, title included. */
+  text: string
+  genres: string
+  leaderTokens: ReadonlySet<string>
+}
+
+type ScoredResult = { result: SearchResult; score: number }
+type ScoreRule = (candidate: Candidate, query: RankingQuery) => number
+
+const MIN_SCORE = -30
+
+const when = (condition: unknown, points: number) => (condition ? points : 0)
+
+/** `hit` points for every matched token, minus `miss` for every other one. */
+const scoreTokens = (tokens: string[], text: string, hit: number, miss: number) =>
+  sumBy(tokens, (token) => (text.includes(token) ? hit : -miss))
+
+const SCORE_RULES: readonly ScoreRule[] = [
+  // Song title
+  ({ title }, { song }) =>
+    song === ""
+      ? 0
+      : when(title === song, 80) +
+        when(title.includes(song), 40) +
+        when(title.startsWith(song), 20),
+  ({ text }, { songTokens }) => scoreTokens(songTokens, text, 12, 18),
+  // Credit
+  ({ text }, { creditTokens }) => scoreTokens(creditTokens, text, 4, 0),
+  // Sideman searches look for other people's albums, so a person's own
+  // albums rank lower.
+  ({ leaderTokens }, { creditTokens }) =>
+    when(
+      creditTokens.length > 0 && creditTokens.every((token) => leaderTokens.has(token)),
+      -24
+    ),
+  // Genre
+  ({ genres }, { genreTokens }) => scoreTokens(genreTokens, genres, 18, 10),
+  // Release metadata
+  ({ result }) =>
+    when(result.type === "master", 8) +
+    when(result.thumb, 4) +
+    when(result.year, 3) +
+    when(result.format?.some((format) => /album|lp|cd/i.test(format)), 3) +
+    when(/various artists/i.test(result.title), -12),
+]
+
+const score = ({ score: value }: ScoredResult) => value
+const year = ({ result }: ScoredResult) => toYear(result) ?? 0
+/** Undated releases go last when the oldest come first. */
+const yearOrLast = ({ result }: ScoredResult) => toYear(result) ?? Infinity
+
+const SORT_ORDERS = {
+  relevance: { by: [score, year], orders: ["desc", "desc"] },
+  year_desc: { by: [year, score], orders: ["desc", "desc"] },
+  year_asc: { by: [yearOrLast, score], orders: ["asc", "desc"] },
+} as const satisfies Record<
+  SearchSortOption,
+  {
+    by: readonly ((item: ScoredResult) => number)[]
+    orders: readonly ("asc" | "desc")[]
+  }
+>
 
 export function rankSearchResults(
   results: SearchResult[],
-  filters: {
-    credit: string
-    song: string
-    genre: string
-  },
-  options: {
-    sort?: SearchSortOption
-  } = {}
-) {
-  const sort = options.sort || "relevance"
+  filters: Pick<SearchCriteria, PrimaryField> & Partial<Pick<SearchCriteria, "sort">>
+): SearchResult[] {
+  const { by, orders } = SORT_ORDERS[filters.sort ?? "relevance"]
+  const query = toQuery(filters)
 
-  return dedupeResults(results)
-    .map((result) => ({
-      result,
-      score: scoreResult(result, filters),
-    }))
-    .filter(({ score }) => score > -30)
-    .sort((a, b) => {
-      if (sort === "year_desc") {
-        return (
-          getYearValue(b.result.year) - getYearValue(a.result.year) ||
-          b.score - a.score
-        )
-      }
-
-      if (sort === "year_asc") {
-        return (
-          getSortableYearValue(a.result.year) -
-            getSortableYearValue(b.result.year) ||
-          b.score - a.score
-        )
-      }
-
-      if (b.score !== a.score) return b.score - a.score
-      return getYearValue(b.result.year) - getYearValue(a.result.year)
-    })
-    .map(({ result }) => result)
+  return flow(
+    (items: SearchResult[]) => uniqBy(items, getDuplicateKey),
+    (items) => items.map((result) => scoreResult(result, query)),
+    filter((item) => item.score > MIN_SCORE),
+    (items) => orderBy(items, [...by], [...orders]),
+    (items) => items.map(({ result }) => result)
+  )(results)
 }
 
-function dedupeResults(results: SearchResult[]) {
-  const seen = new Set<string>()
-
-  return results.filter((result) => {
-    const key = [
-      normalizeForRanking(result.title),
-      result.year || "",
-      result.country || "",
-    ].join("|")
-
-    if (seen.has(key)) return false
-    seen.add(key)
-    return true
-  })
+function scoreResult(result: SearchResult, query: RankingQuery): ScoredResult {
+  const candidate = toCandidate(result)
+  return { result, score: sumBy(SCORE_RULES, (rule) => rule(candidate, query)) }
 }
 
-function scoreResult(
-  result: SearchResult,
-  filters: {
-    credit: string
-    song: string
-    genre: string
+const toQuery = ({
+  song,
+  credit,
+  genre,
+}: Pick<SearchCriteria, PrimaryField>): RankingQuery => ({
+  song: normalizeForRanking(song),
+  songTokens: tokenize(song),
+  creditTokens: tokenize(credit),
+  genreTokens: tokenize(genre),
+})
+
+const toCandidate = (result: SearchResult): Candidate => {
+  const { title, artist, country, format, label, genre, style, catno } = result
+  return {
+    result,
+    title: normalizeForRanking(title),
+    text: joinText([title, artist, country, format, label, genre, style, catno]),
+    genres: joinText([genre, style]),
+    // Discogs titles read "Artist - Album".
+    leaderTokens: new Set(tokenize(title.split(/\s+[-–—]\s+/)[0] ?? "")),
   }
-) {
-  const normalizedTitle = normalizeForRanking(result.title)
-  const normalizedQuery = normalizeForRanking(filters.song)
-  const queryTokens = tokenize(filters.song)
-  const creditTokens = tokenize(filters.credit)
-  const genreTokens = tokenize(filters.genre)
-  const metadata = normalizeForRanking(
-    [
-      result.artist,
-      result.country,
-      result.format?.join(" "),
-      result.label?.join(" "),
-      result.genre?.join(" "),
-      result.style?.join(" "),
-      result.catno,
-    ]
-      .filter(Boolean)
-      .join(" ")
-  )
-  const searchableText = `${normalizedTitle} ${metadata}`.trim()
-  const primaryArtist = getPrimaryArtist(result.title)
-  let score = 0
-
-  if (normalizedQuery) {
-    if (normalizedTitle === normalizedQuery) score += 80
-    if (normalizedTitle.includes(normalizedQuery)) score += 40
-    if (normalizedTitle.startsWith(normalizedQuery)) score += 20
-
-    const matchedTokens = queryTokens.filter((token) =>
-      searchableText.includes(token)
-    )
-    score += matchedTokens.length * 12
-    score -= (queryTokens.length - matchedTokens.length) * 18
-  }
-
-  if (creditTokens.length > 0) {
-    const matchedCreditTokens = creditTokens.filter((token) =>
-      searchableText.includes(token)
-    )
-    score += matchedCreditTokens.length * 4
-
-    const primaryArtistTokens = new Set(tokenize(primaryArtist))
-    const primaryArtistMatches = creditTokens.filter((token) =>
-      primaryArtistTokens.has(token)
-    )
-    if (
-      primaryArtistMatches.length === creditTokens.length &&
-      creditTokens.length > 0
-    ) {
-      score -= 24
-    }
-  }
-
-  if (genreTokens.length > 0) {
-    const genreText = normalizeForRanking(
-      [result.genre?.join(" "), result.style?.join(" ")].filter(Boolean).join(" ")
-    )
-    const matchedGenreTokens = genreTokens.filter((token) =>
-      genreText.includes(token)
-    )
-    score += matchedGenreTokens.length * 18
-    score -= (genreTokens.length - matchedGenreTokens.length) * 10
-  }
-
-  if (result.type === "master") score += 8
-  if (result.thumb) score += 4
-  if (result.year) score += 3
-  if (result.format?.some((format) => /album|lp|cd/i.test(format))) score += 3
-  if (/various artists/i.test(result.title)) score -= 12
-
-  return score
 }
 
-function tokenize(value: string) {
-  return normalizeForRanking(value)
+const joinText = (values: ReadonlyArray<string | string[] | undefined>) =>
+  normalizeForRanking(values.flat().filter(Boolean).join(" "))
+
+const getDuplicateKey = ({ title, year, country }: SearchResult) =>
+  [normalizeForRanking(title), year ?? "", country ?? ""].join("|")
+
+const tokenize = (value: string) =>
+  normalizeForRanking(value)
     .split(" ")
     .filter((token) => token.length > 1)
-}
 
-function getPrimaryArtist(title: string) {
-  return normalizeForRanking(title.split(/\s+[-–—]\s+/)[0] || "")
-}
-
-function getYearValue(year?: string) {
+function toYear({ year }: SearchResult) {
   const value = Number(year)
-  return Number.isFinite(value) ? value : 0
-}
-
-function getSortableYearValue(year?: string) {
-  const value = Number(year)
-  return Number.isFinite(value) && value > 0 ? value : Number.MAX_SAFE_INTEGER
+  return value > 0 ? value : undefined
 }

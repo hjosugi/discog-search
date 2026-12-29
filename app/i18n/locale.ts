@@ -1,4 +1,15 @@
-import { en, ja, type MessageKey, type Messages } from "./messages"
+import {
+  isApiErrorCode,
+  type ApiErrorCode,
+} from "../utils/apiErrors"
+import { isOneOf } from "../utils/object"
+import {
+  en,
+  ja,
+  type MessageKey,
+  type MessageParam,
+  type Messages,
+} from "./messages"
 
 export const LOCALES = ["en", "ja"] as const
 export type Locale = (typeof LOCALES)[number]
@@ -6,99 +17,53 @@ export const DEFAULT_LOCALE: Locale = "en"
 export const LOCALE_COOKIE = "lang"
 
 const dictionaries: Record<Locale, Messages> = { en, ja }
+const INTL_LOCALES = {
+  en: "en-US",
+  ja: "ja-JP",
+} as const satisfies Record<Locale, string>
 
-export type TranslationParams = Record<string, string | number>
-export type Translate = (key: MessageKey, params?: TranslationParams) => string
+/** A message takes a params object exactly when its text has placeholders. */
+type TranslateArgs<Key extends MessageKey> = [MessageParam<Key>] extends [never]
+  ? []
+  : [params: Record<MessageParam<Key>, string | number>]
 
-export function isLocale(value: unknown): value is Locale {
-  return typeof value === "string" && (LOCALES as readonly string[]).includes(value)
-}
+export type Translate = <Key extends MessageKey>(
+  key: Key,
+  ...args: TranslateArgs<Key>
+) => string
 
-export function translate(
-  locale: Locale,
-  key: MessageKey,
-  params: TranslationParams = {}
-) {
-  const template = dictionaries[locale][key] ?? en[key]
-  return template.replace(/\{(\w+)\}/g, (match, name: string) =>
-    name in params ? String(params[name]) : match
-  )
-}
+export const isLocale = isOneOf(LOCALES)
 
-export function createTranslator(locale: Locale): Translate {
-  return (key, params) => translate(locale, key, params)
-}
+export const createTranslator =
+  (locale: Locale): Translate =>
+  (key, ...[params = {}]: [params?: Record<string, string | number>]) =>
+    dictionaries[locale][key].replace(/\{(\w+)\}/g, (placeholder, name: string) =>
+      String(params[name] ?? placeholder)
+    )
 
-export function formatNumber(locale: Locale, value: number) {
-  return value.toLocaleString(locale === "ja" ? "ja-JP" : "en-US")
-}
+export const formatNumber = (locale: Locale, value: number) =>
+  value.toLocaleString(INTL_LOCALES[locale])
 
-export function formatDate(locale: Locale, value: number | Date) {
-  return new Date(value).toLocaleDateString(locale === "ja" ? "ja-JP" : "en-US")
-}
+export const formatDate = (locale: Locale, value: number | Date) =>
+  new Date(value).toLocaleDateString(INTL_LOCALES[locale])
 
-/** Reads the `lang` cookie value from a Cookie header or `document.cookie`. */
-export function getLocaleFromCookie(cookie: string | null | undefined) {
-  const match = cookie?.match(/(?:^|;\s*)lang=([^;]+)/)
-  const value = match ? decodeURIComponent(match[1]) : null
+/** Reads the `lang` cookie from `document.cookie`. */
+export function getLocaleFromCookie(cookie: string) {
+  const value = cookie.match(/(?:^|;\s*)lang=([^;]+)/)?.[1]
   return isLocale(value) ? value : null
 }
 
-/**
- * Picks the best supported locale from an Accept-Language header (or a
- * navigator.languages list), honouring q-values.
- */
-export function negotiateLocale(
-  acceptLanguage: string | readonly string[] | null | undefined
-): Locale {
-  const ranges =
-    typeof acceptLanguage === "string"
-      ? acceptLanguage.split(",").map((part, index) => {
-          const [tag, ...params] = part.trim().split(";")
-          const quality = params
-            .map((param) => param.trim().match(/^q=([0-9.]+)$/)?.[1])
-            .find(Boolean)
-          return { tag, quality: quality ? Number(quality) : 1, index }
-        })
-      : (acceptLanguage || []).map((tag, index) => ({ tag, quality: 1, index }))
+/** The first supported language in `navigator.languages` order. */
+export const negotiateLocale = (languages: readonly string[]): Locale =>
+  languages.map((tag) => tag.toLowerCase().split("-")[0]).find(isLocale) ??
+  DEFAULT_LOCALE
 
-  const best = ranges
-    .filter((range) => range.tag && range.quality > 0)
-    .sort((a, b) => b.quality - a.quality || a.index - b.index)
-    .map((range) => range.tag.toLowerCase().split("-")[0])
-    .find(isLocale)
+export const buildLocaleCookie = (locale: Locale) =>
+  `${LOCALE_COOKIE}=${locale}; Path=/; Max-Age=31536000; SameSite=Lax`
 
-  return best ?? DEFAULT_LOCALE
-}
-
-/** Server-side choice: explicit cookie first, then Accept-Language. */
-export function resolveRequestLocale(request: Request): Locale {
-  return (
-    getLocaleFromCookie(request.headers.get("Cookie")) ??
-    negotiateLocale(request.headers.get("Accept-Language"))
-  )
-}
-
-export function buildLocaleCookie(locale: Locale) {
-  return `${LOCALE_COOKIE}=${locale}; Path=/; Max-Age=31536000; SameSite=Lax`
-}
-
-/** Localized text for an API error code, falling back to the server message. */
-export function translateApiError(
+/** Localized text for an API error code, or the fallback for unknown codes. */
+export const translateApiError = (
   t: Translate,
-  code: string | undefined,
+  code: ApiErrorCode | (string & {}) | undefined,
   fallback: string
-) {
-  switch (code) {
-    case "discogs_auth":
-    case "discogs_rate_limited":
-    case "discogs_not_found":
-    case "discogs_bad_response":
-    case "discogs_error":
-    case "bad_request":
-    case "internal":
-      return t(`error.${code}`)
-    default:
-      return fallback
-  }
-}
+) => (isApiErrorCode(code) ? t(`error.${code}`) : fallback)

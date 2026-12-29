@@ -1,13 +1,13 @@
+import { partition } from "es-toolkit"
 import { useMemo } from "react"
 import {
   data as routeData,
   isRouteErrorResponse,
   Link as RouterLink,
-  useLoaderData,
-  useRouteError,
 } from "react-router"
 import { Box, Button, Divider } from "@chakra-ui/react"
 
+import type { Route } from "./+types/search.$Id"
 import { AppIcon } from "~/components/AppIcon"
 import { FavoriteButton } from "~/components/FavoriteButton"
 import { AlbumErrorState } from "~/components/album/AlbumErrorState"
@@ -35,12 +35,9 @@ import {
   getThumbnailImage,
   pickSelectedTrack,
 } from "~/utils/albumDetail"
-import {
-  api,
-  getApiErrorCode,
-  getApiErrorMessage,
-  toQueryObject,
-} from "~/utils/apiClient"
+import { api, toQueryObject } from "~/utils/apiClient"
+import { getApiErrorCode } from "~/utils/apiErrors"
+import { defined } from "~/utils/object"
 import { buildPlaybackQuery } from "~/utils/streaming"
 import {
   filterCreditsByRole,
@@ -50,51 +47,22 @@ import {
   isPerformanceRole,
 } from "~/utils/trackCredits"
 
-type LoaderData = ReleaseApiData
-
 export async function clientLoader({
   params,
   request,
-}: {
-  params: { Id: string }
-  request: Request
-}) {
-  const url = new URL(request.url)
-  const albumId = params.Id
-
-  if (!albumId) {
-    throw new Response("Album ID is required", { status: 400 })
-  }
-
-  const response = await api.api.releases({ id: albumId }).get({
-    query: toQueryObject(url.searchParams),
+}: Route.ClientLoaderArgs): Promise<ReleaseApiData> {
+  const { data, error, status } = await api.api.releases({ id: params.Id }).get({
+    query: toQueryObject(new URL(request.url).searchParams),
   })
-
-  if (response.error) {
-    throw routeData(
-      {
-        message: getApiErrorMessage(response.error, "Failed to fetch album data."),
-        code: getApiErrorCode(response.error),
-      },
-      { status: response.status }
-    )
-  }
-
-  const data = response.data as unknown as LoaderData | null
-
-  if (!data) {
-    throw new Response("Failed to fetch album data.", { status: 500 })
-  }
-
+  if (!data) throw routeData(error.value, { status })
   return data
 }
 
-export function meta({ data }: { data?: LoaderData }) {
-  return buildAlbumPageMeta(data, getActiveLocale())
+export function meta({ loaderData }: Route.MetaArgs) {
+  return buildAlbumPageMeta(loaderData, getActiveLocale())
 }
 
-export function ErrorBoundary() {
-  const error = useRouteError()
+export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
   const { t } = useI18n()
 
   return (
@@ -102,14 +70,18 @@ export function ErrorBoundary() {
       status={isRouteErrorResponse(error) ? error.status : 500}
       message={
         isRouteErrorResponse(error)
-          ? getRouteErrorMessage(error.data, t)
+          ? translateApiError(
+              t,
+              getApiErrorCode(error.data),
+              t("error.albumFailed")
+            )
           : t("error.albumFailed")
       }
     />
   )
 }
 
-export default function AlbumView() {
+export default function AlbumView({ loaderData }: Route.ComponentProps) {
   const {
     master,
     release,
@@ -119,7 +91,7 @@ export default function AlbumView() {
     backQuery,
     detailId,
     detailKind,
-  } = useLoaderData<LoaderData>()
+  } = loaderData
   const { t } = useI18n()
   const location = { detailId, detailKind, backQuery }
   const tracks = useMemo(
@@ -135,15 +107,13 @@ export default function AlbumView() {
     tracks,
     release.extraartists
   )
-  const performanceCredits = selectedCredits.filter((credit) =>
-    isPerformanceRole(credit.role)
+  const [performanceCredits, otherCredits] = partition(
+    selectedCredits,
+    (credit) => isPerformanceRole(credit.role)
   )
   const visiblePerformanceCredits = filterCreditsByRole(
     performanceCredits,
     roleFilter
-  )
-  const otherCredits = selectedCredits.filter(
-    (credit) => !isPerformanceRole(credit.role)
   )
   const artistName = getArtistName(release, master)
   const videos = getMatchingVideos(release.videos || [], selectedTrack?.title)
@@ -182,7 +152,7 @@ export default function AlbumView() {
         selectedTrack={selectedTrack}
         actions={
           <FavoriteButton
-            album={{
+            album={defined({
               id: detailId,
               kind: detailKind,
               title: release.title,
@@ -191,7 +161,7 @@ export default function AlbumView() {
               thumb: getThumbnailImage(release, master) || undefined,
               credit: creditSearch || undefined,
               song: searchQuery || undefined,
-            }}
+            })}
           />
         }
         performerSummary={
@@ -279,19 +249,4 @@ export default function AlbumView() {
 function getCreditSearch(backQuery: string) {
   const params = new URLSearchParams(backQuery)
   return (params.get("credit") || params.get("person") || "").trim()
-}
-
-function getRouteErrorMessage(
-  data: unknown,
-  t: ReturnType<typeof useI18n>["t"]
-) {
-  if (data && typeof data === "object" && "message" in data) {
-    const { message, code } = data as { message?: unknown; code?: unknown }
-    return translateApiError(
-      t,
-      typeof code === "string" ? code : undefined,
-      typeof message === "string" ? message : t("error.albumFailed")
-    )
-  }
-  return typeof data === "string" && data ? data : t("error.albumFailed")
 }
