@@ -95,16 +95,18 @@ Vite in a second terminal. It serves the pages with hot reload and forwards
 bun run dev:vite
 ```
 
-Run the checks used by CI:
+Run the checks used by CI. `typecheck` comes first because it generates types
+that `lint` needs:
 
 ```sh
-bun run lint
 bun run typecheck
+bun run lint
 bun run test
 bun run build
 ```
 
-Run the mocked Playwright search flow locally:
+CI also runs the Playwright tests against a mock Discogs API. To run them
+locally:
 
 ```sh
 bun x playwright install chromium
@@ -131,7 +133,7 @@ Deploy manually from a configured local environment:
 bun run deploy
 ```
 
-GitHub Actions runs `lint`, `typecheck`, `test`, and `build` on pull requests and pushes to `main`, and `bun audit` weekly and whenever dependencies change. The deploy workflow runs after the `CI` workflow succeeds on `main`, then deploys with `cloudflare/wrangler-action` when these repository secrets are configured:
+GitHub Actions runs `typecheck`, `lint`, `test`, `build`, and the Playwright tests on pull requests and pushes to `main`, and `bun audit` weekly and whenever dependencies change. The deploy workflow runs after the `CI` workflow succeeds on `main`, then deploys with `cloudflare/wrangler-action` when these repository secrets are configured:
 
 - `CLOUDFLARE_API_TOKEN`
 - `CLOUDFLARE_ACCOUNT_ID`

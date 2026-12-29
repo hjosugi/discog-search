@@ -79,8 +79,7 @@ Dependabot (`.github/dependabot.yml`) opens grouped weekly pull requests for:
   React Router packages always move together;
 - GitHub Actions used by the workflows.
 
-Every update PR must pass the `CI` workflow (`lint`, `typecheck`, `test`,
-`build`). Major updates of React, React Router, Chakra UI, Elysia, Vite, or
-Wrangler should also be checked with `bun run test:e2e` before merging.
+Every update PR must pass the `CI` workflow (`typecheck`, `lint`, `test`,
+`build`, and the Playwright tests).
 
 Update the "Current toolchain" table above whenever a major version changes.
